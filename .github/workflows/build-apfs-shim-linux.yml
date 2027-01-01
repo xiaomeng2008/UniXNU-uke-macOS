@@ -1,0 +1,178 @@
+name: build-apfs-shim-linux
+
+# Build the minimal NGPUADD2 boot-shim addon (apfs_boot_util) on ubuntu-latest
+# using upstream's proven macOS arm64e cross-compile recipe (MacOSX26.1.sdk +
+# apple-libtapi + TongHuaQWQ/xnu-linux-toolchain + ProcursusTeam/ldid).
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_commit:
+        description: 'UniXNU commit for apfs_boot_util.c and addon-add-dir.py'
+        required: false
+        default: '0251c95b021d5bc023f388b63a5d9549106a6e99'
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_SDK_URL: https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz
+  MACOSX_SDK_SHA256: beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c
+  APPLE_LIBTAPI_COMMIT: fa9443738c1a18accef4244732ec6d6ee97a8133
+  XNU_LINUX_PREFIX: /home/runner/.local/xnu-linux
+
+jobs:
+  apfs-shim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out UniXNU at pinned main commit
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_commit || '0251c95b021d5bc023f388b63a5d9549106a6e99' }}
+          path: UniXNU
+
+      - name: Check out xnu-linux-toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/xnu-linux-toolchain
+          ref: feat/macos27-arm64e-vtable-and-toolchain-fixes
+          path: xnu-linux-toolchain
+
+      - name: Install Linux host dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            autoconf automake build-essential ca-certificates clang cmake curl \
+            git libblocksruntime-dev libbsd-dev libbz2-dev libplist-dev libssl-dev \
+            libtool llvm pkg-config python3 uuid-dev xz-utils zlib1g-dev
+
+      - name: Download macOS 26.1 SDK (pinned SHA-256)
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" "$MACOSX_SDK_URL"
+          echo "$MACOSX_SDK_SHA256  $RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/MacOSX26.1.sdk"
+          tar -xJf "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" -C "$RUNNER_TEMP/MacOSX26.1.sdk" --strip-components=1
+
+      - name: Restore optional Linux cross-toolchain cache
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.local/xnu-linux
+          key: nativemetal-linux-tc-v2-tapi-${{ hashFiles('xnu-linux-toolchain/bootstrap.sh', 'xnu-linux-toolchain/toolchain/**') }}
+
+      - name: Build apple-libtapi (cold runs only)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          SRC="$RUNNER_TEMP/apple-libtapi"
+          git clone -q https://github.com/tpoechtrager/apple-libtapi.git "$SRC"
+          git -C "$SRC" checkout -q "$APPLE_LIBTAPI_COMMIT"
+          INSTALLPREFIX="$XNU_LINUX_PREFIX" CC=clang CXX=clang++ JOBS="$(nproc)" "$SRC/build.sh"
+          INSTALLPREFIX="$XNU_LINUX_PREFIX" "$SRC/install.sh"
+
+      - name: Bootstrap xnu-linux-toolchain (cold runs only)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        working-directory: xnu-linux-toolchain
+        env:
+          XNU_LINUX_WORK: ${{ runner.temp }}/xnu-linux-work
+        run: |
+          set -euxo pipefail
+          ./bootstrap.sh --prefix "$XNU_LINUX_PREFIX" --jobs "$(nproc)"
+          "$XNU_LINUX_PREFIX/cctools/bin/ld" -v 2>&1 | tee "$RUNNER_TEMP/ld-version.txt"
+          grep -q "TAPI support" "$RUNNER_TEMP/ld-version.txt"
+
+      - name: Build ldid for Mach-O ad-hoc signing
+        run: |
+          set -euxo pipefail
+          SRC="$RUNNER_TEMP/ldid-src"
+          git clone -q https://github.com/ProcursusTeam/ldid.git "$SRC"
+          git -C "$SRC" checkout -q af86971ae72ec3ed3d0a699107c4e882324c941b
+          make -C "$SRC" -j"$(nproc)" VERSION=2.1.5-procursus7
+          install -m755 "$SRC/ldid" "$RUNNER_TEMP/ldid"
+
+      - name: Compile, sign, compute CDHash, and pack boot-shims.bin
+        run: |
+          set -euxo pipefail
+          SDK="$RUNNER_TEMP/MacOSX26.1.sdk"
+          LD64="$XNU_LINUX_PREFIX/cctools/bin/ld"
+          mkdir -p out/bootshim
+
+          # Compile arm64e macOS executable with cctools ld64
+          clang -target arm64e-apple-macos15.0 -isysroot "$SDK" \
+            -fuse-ld="$LD64" -O2 -Wall -Werror \
+            UniXNU/scripts/macos-boot-shims/apfs_boot_util.c \
+            -o out/bootshim/apfs_boot_util
+
+          # Ad-hoc sign with identifier matching UniXNU/scripts/build-boot-runtime.py
+          "$RUNNER_TEMP/ldid" -S -Iorg.unixnu.apfs_boot_util -M out/bootshim/apfs_boot_util || \
+          "$RUNNER_TEMP/ldid" -S -Iorg.unixnu.apfs_boot_util out/bootshim/apfs_boot_util
+
+          # Verify Mach-O signature and extract exact SHA-256 CDHash (first 20 bytes)
+          python3 - <<'PY'
+          import hashlib, json, struct, subprocess
+          from pathlib import Path
+
+          exe = Path('out/bootshim/apfs_boot_util')
+          data = exe.read_bytes()
+          magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from('<IIIIIIII', data, 0)
+          assert magic == 0xfeedfacf, f'bad Mach-O magic {hex(magic)}'
+          print(f'Mach-O64: cputype={hex(cputype)} cpusubtype={hex(cpusubtype)} ncmds={ncmds}')
+
+          off = 32
+          sig_off = sig_sz = None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from('<II', data, off)
+              if cmd == 0x1d:  # LC_CODE_SIGNATURE
+                  sig_off, sig_sz = struct.unpack_from('<II', data, off + 8)
+                  break
+              off += cmdsize
+          assert sig_off is not None, 'LC_CODE_SIGNATURE missing!'
+
+          sb_magic, sb_len, sb_count = struct.unpack_from('>III', data, sig_off)
+          assert sb_magic == 0xfade0cc0, f'bad SuperBlob magic {hex(sb_magic)}'
+          cdhashes = []
+          for i in range(sb_count):
+              slot_type, blob_off = struct.unpack_from('>II', data, sig_off + 12 + i * 8)
+              if slot_type == 0 or (0x1000 <= slot_type < 0x1005):
+                  b_off = sig_off + blob_off
+                  b_magic, b_len = struct.unpack_from('>II', data, b_off)
+                  if b_magic == 0xfade0c02:  # CSMAGIC_CODEDIRECTORY
+                      ver, flags, hash_off, ident_off, n_special, n_code, code_limit, hash_size, hash_type, platform, page_size = struct.unpack_from('>IIIIIIIBBBB', data, b_off + 8)
+                      blob_bytes = data[b_off:b_off + b_len]
+                      if hash_type == 2:  # SHA-256
+                          cd = hashlib.sha256(blob_bytes).digest()[:20].hex()
+                          cdhashes.append(cd)
+                          print(f'CodeDirectory slot={slot_type} ver={hex(ver)} hashType={hash_type} pageSize={1 << page_size} cdhash={cd}')
+                      elif hash_type == 1:  # SHA-1
+                          cd = hashlib.sha1(blob_bytes).digest().hex()
+                          print(f'CodeDirectory slot={slot_type} ver={hex(ver)} hashType={hash_type} pageSize={1 << page_size} sha1_cdhash={cd}')
+          assert cdhashes, 'No SHA-256 CodeDirectory found!'
+          # Deduplicate preserving order
+          uniq = list(dict.fromkeys(cdhashes))
+          Path('out/cdhashes.json').write_text(json.dumps({'cdhashes': uniq, 'apfs_boot_util': uniq}, indent=2) + '\n')
+
+          base = Path('out/boot-shims-empty.bin')
+          base.write_bytes(b'NGPUADD2' + struct.pack('<IIQ', 0, 0, 24))
+          subprocess.run(['python3', 'UniXNU/scripts/addon-add-dir.py', str(base), 'out/boot-shims.bin', 'bootshim', 'out/bootshim'], check=True)
+          addon = Path('out/boot-shims.bin')
+          print(f'boot-shims.bin: {addon.stat().st_size} bytes, magic={addon.read_bytes()[:8]!r}, sha256={hashlib.sha256(addon.read_bytes()).hexdigest()}')
+          PY
+
+          (cd out && sha256sum boot-shims.bin bootshim/apfs_boot_util cdhashes.json > SHA256SUMS)
+          cat out/SHA256SUMS
+          cat out/cdhashes.json
+
+      - name: Upload apfs-shim-addon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apfs-shim-addon
+          path: |
+            out/boot-shims.bin
+            out/bootshim/apfs_boot_util
+            out/cdhashes.json
+            out/SHA256SUMS
+          retention-days: 14
