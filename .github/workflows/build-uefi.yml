@@ -67,6 +67,17 @@ jobs:
         run: |
           set -euo pipefail
           git submodule update --init --depth 1 drivers/DarwinBoot
+          python3 - <<'PY'
+          p = 'drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c'
+          s = open(p, 'r', encoding='utf-8').read()
+          assert '#define BLOCK_SIZE   SIZE_2MB' in s or '#define BLOCK_SIZE         SIZE_2MB' in s, 'BLOCK_SIZE SIZE_2MB not found'
+          import re
+          s2, n = re.subn(r'(?m)^(#define\s+BLOCK_SIZE\s+)SIZE_2MB\b', r'\1SIZE_32MB', s)
+          assert n == 1, f'Expected 1 replacement, got {n}'
+          open(p, 'w', encoding='utf-8').write(s2)
+          print('Patched', p, '-> BLOCK_SIZE = SIZE_32MB')
+          PY
+          grep -n 'BLOCK_SIZE' drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
           cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
           ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
 
