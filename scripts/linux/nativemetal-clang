@@ -1,0 +1,35 @@
+#!/bin/sh
+# Linux Mach-O compiler wrapper for scripts/build-nativemetal-v2.py.
+#
+# Invoked through paths named "clang" and "clang++".  It only adds
+# --ld-path for link steps: compile-only probes in Mesa use
+# -Werror=unused-command-line-argument, which rejects --ld-path on -c/-E/-S.
+set -eu
+
+case "$(basename "$0")" in
+  *++) real="${NATIVEMETAL_CLANGXX:-clang++}" ;;
+  *)   real="${NATIVEMETAL_CLANG:-clang}" ;;
+esac
+case "$real" in
+  /*) ;;
+  *)
+    resolved="$(command -v "$real" 2>/dev/null || true)"
+    if [ -z "$resolved" ] || [ "$resolved" = "$0" ]; then
+      echo "nativemetal-clang: refusing recursive compiler resolution for $real" >&2
+      exit 127
+    fi
+    real="$resolved"
+    ;;
+esac
+
+link=1
+for arg in "$@"; do
+  case "$arg" in
+    -c|-E|-S|-M|-MM|-fsyntax-only) link=0 ;;
+  esac
+done
+
+if [ "$link" = 1 ] && [ -n "${NATIVEMETAL_LD64:-}" ]; then
+  exec "$real" --ld-path="$NATIVEMETAL_LD64" "$@"
+fi
+exec "$real" "$@"

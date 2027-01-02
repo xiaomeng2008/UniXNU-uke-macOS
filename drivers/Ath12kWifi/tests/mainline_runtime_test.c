@@ -175,12 +175,16 @@ static void join_channel_hint(void) {
   assert(!nw_wifi_connect(name, sizeof(name) - 1, first, NULL, 0) && ui.frequency == 2412);
   assert(!nw_wifi_connect((const u8 *)"missing", 7, NULL, NULL, 0) && !ui.frequency);
   memcpy(status.bssid, first, ETH_ALEN); status.state = NW_STA_UP;
-  nw_mainline_rate_update(first, 12010); nw_mainline_rate_update(second, 999);
-  struct nw_wifi_status copy; nw_wifi_status_get(&copy); assert(copy.tx_rate_100kbps == 12010);
+  nw_mainline_rate_update(first, 12010, NW_PHY_HE, 160, 11, 2, 800, 4);
+  nw_mainline_rate_update(second, 999, NW_PHY_VHT, 80, 9, 2, 400, 4);
+  struct nw_wifi_status copy; nw_wifi_status_get(&copy);
+  assert(copy.tx_rate_100kbps == 12010 && copy.tx_width_mhz == 160 && copy.tx_phy == NW_PHY_HE &&
+         copy.tx_mcs == 11 && copy.tx_nss == 2 && copy.tx_gi_ns == 800 && copy.ap_nss == 4);
   nw_wifi_power(1); nw_mainline_run(); nw_wifi_status_get(&copy);
-  assert(!copy.tx_rate_100kbps); bss_count = 0;
+  assert(!copy.tx_rate_100kbps && !copy.tx_width_mhz && !copy.tx_gi_ns && !copy.tx_phy && !copy.tx_mcs && !copy.tx_nss &&
+         !copy.ap_nss); bss_count = 0;
   authorized_fixture(); event(NW_CONTROL_SET_PORT, 0, &view); nw_wifi_status_get(&copy);
-  assert(copy.state == NW_STA_IDLE && !copy.ssid_len && !copy.freq_mhz && !copy.tx_rate_100kbps);
+  assert(copy.state == NW_STA_IDLE && !copy.ssid_len && !copy.freq_mhz && !copy.tx_rate_100kbps && !copy.tx_phy);
   authorized_fixture(); event(NW_CONTROL_SET_OPERSTATE, 0, &view); nw_wifi_status_get(&copy);
   assert(copy.state == NW_STA_IDLE && !copy.ssid_len);
 }

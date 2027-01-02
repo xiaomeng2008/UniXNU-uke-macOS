@@ -1,0 +1,232 @@
+diff --git a/src/bin/apfs-pack.rs b/src/bin/apfs-pack.rs
+index 2473b5c..7ed8aee 100644
+--- a/src/bin/apfs-pack.rs
++++ b/src/bin/apfs-pack.rs
+@@ -81,7 +81,7 @@ impl Tree {
+                     Some(p) if matches!(p.kind, EntryKind::Dir) => {}
+                     Some(_) => bail!("{}: parent {dir} is not a directory", e.path),
+                     None => {
+-                        let d = FileEntry { path: dir.clone(), kind: EntryKind::Dir, mode: 0o755, uid: 0, gid: 0, mtime_ns: e.mtime_ns, size: 0 };
++                        let d = FileEntry { path: dir.clone(), kind: EntryKind::Dir, mode: 0o755, uid: 0, gid: 0, mtime_ns: e.mtime_ns, bsd_flags: 0, xattrs: Vec::new(), size: 0 };
+                         self.entries.insert(dir.clone(), d);
+                     }
+                 }
+@@ -137,6 +137,8 @@ impl Tree {
+                 uid,
+                 gid,
+                 mtime_ns: (md.mtime() as u64) * 1_000_000_000 + md.mtime_nsec() as u64,
++                bsd_flags: 0,
++                xattrs: Vec::new(),
+                 size: content_size,
+             };
+             self.insert(e)?;
+@@ -188,7 +190,7 @@ impl Tree {
+                 self.skipped += 1;
+                 continue;
+             };
+-            self.insert(FileEntry { path, kind, mode, uid, gid, mtime_ns, size })?;
++            self.insert(FileEntry { path, kind, mode, uid, gid, mtime_ns, bsd_flags: 0, xattrs: Vec::new(), size })?;
+         }
+         Ok(())
+     }
+@@ -231,6 +233,7 @@ fn main() -> Result<()> {
+             *uuid::Uuid::new_v4().as_bytes(),
+             now,
+             entries,
++            false,
+         )?;
+         cb.build()?;
+         cb.sealed
+diff --git a/src/builder.rs b/src/builder.rs
+index f7d3575..b356fe0 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -63,11 +63,13 @@ pub const MKFS_XID: u64 = 2;
+ /// less than MKFS_XID so the volume reads as "formatted earlier, mounted now".
+ pub const FORMAT_XID: u64 = 1;
+ 
+-/// Dentry hash of a name on a normalization-insensitive, case-sensitive volume. ASCII names only (NFD is the identity there).
+-pub fn dentry_hash_standalone(name: &str) -> u32 {
++/// Dentry hash of a name on a normalization-insensitive volume. ASCII only: on a
++/// case-insensitive volume uppercase ASCII letters are folded to lowercase before the hash.
++pub fn dentry_hash_standalone(name: &str, case_insensitive: bool) -> u32 {
+     let mut hash: u32 = 0xFFFFFFFF;
+     let table = crc32c_table();
+     for c in name.chars() {
++        let c = if case_insensitive { c.to_ascii_lowercase() } else { c };
+         let utf32 = (c as u32).to_le_bytes();
+         for &byte in &utf32 {
+             hash = table[((hash ^ (byte as u32)) & 0xff) as usize] ^ (hash >> 8);
+@@ -428,13 +430,18 @@ pub struct FileEntry {
+     pub uid: u32,
+     pub gid: u32,
+     pub mtime_ns: u64,
++    /// BSD file flags (`UF_*`/`SF_*`), preserved on the inode.
++    pub bsd_flags: u32,
++    /// Extra embedded extended attributes (name, value), besides the file-system-owned
++    /// symlink/decmpfs/ResourceFork attributes.
++    pub xattrs: Vec<(String, Vec<u8>)>,
+     /// Content length of a `File`.
+     pub size: u64,
+ }
+ 
+ impl FileEntry {
+     pub fn file_mem(path: &str, data: Vec<u8>) -> Self {
+-        FileEntry { path: path.into(), mode: 0o644, uid: 0, gid: 0, mtime_ns: 0, size: data.len() as u64, kind: EntryKind::File(Source::Mem(data)) }
++        FileEntry { path: path.into(), mode: 0o644, uid: 0, gid: 0, mtime_ns: 0, bsd_flags: 0, xattrs: Vec::new(), size: data.len() as u64, kind: EntryKind::File(Source::Mem(data)) }
+     }
+ 
+     fn name(&self) -> &str {
+@@ -470,6 +477,7 @@ pub struct ContainerBuilder<'a> {
+     pub nx_uuid: [u8; 16],
+     pub vol_uuid: [u8; 16],
+     pub timestamp: u64,
++    pub case_insensitive: bool,
+     pub sb_template: Vec<u8>,
+     /// Every sealed object written: (first block, block count).
+     pub sealed: Vec<(u64, u64)>,
+@@ -539,10 +547,10 @@ fn omap_recs(maps: &[(u64, u64)]) -> Vec<Rec> {
+ }
+ 
+ /// Catalog records for the whole volume, sorted in apfsck key order.
+-fn catalog_records(entries: &[FileEntry], paddrs: &[u64], ts: u64) -> Vec<Rec> {
++fn catalog_records(entries: &[FileEntry], paddrs: &[u64], ts: u64, case_insensitive: bool) -> Vec<Rec> {
+     let drec_key = |parent: u64, name: &str| -> Vec<u8> {
+         let mut k = u64le((9u64 << 60) | parent).to_vec();
+-        k.extend(u32le(dentry_hash_standalone(name) | (name.len() + 1) as u32));
++        k.extend(u32le(dentry_hash_standalone(name, case_insensitive) | (name.len() + 1) as u32));
+         k.extend(name.bytes());
+         k.push(0);
+         k
+@@ -646,24 +654,24 @@ fn catalog_records(entries: &[FileEntry], paddrs: &[u64], ts: u64) -> Vec<Rec> {
+         match &e.kind {
+             EntryKind::Dir => {
+                 let n = nchildren.get(&ino).copied().unwrap_or(0);
+-                recs.push(inode(n, None, PLAIN));
++                recs.push(inode(n, None, InodeExtra { bsd_flags: e.bsd_flags, ..PLAIN }));
+             }
+             EntryKind::File(_) => {
+                 let alloced = e.size.next_multiple_of(BLOCK_SIZE as u64);
+-                recs.push(inode(1, (e.size > 0).then_some((e.size, alloced)), PLAIN));
++                recs.push(inode(1, (e.size > 0).then_some((e.size, alloced)), InodeExtra { bsd_flags: e.bsd_flags, ..PLAIN }));
+                 if e.size > 0 {
+                     stream(&mut recs, ino, alloced, paddrs[i], true);
+                 }
+             }
+             EntryKind::Symlink(target) => {
+-                recs.push(inode(1, None, PLAIN));
++                recs.push(inode(1, None, InodeExtra { bsd_flags: e.bsd_flags, ..PLAIN }));
+                 let mut data = target.as_bytes().to_vec();
+                 data.push(0);
+                 recs.push(xattr(b"com.apple.fs.symlink", 0x2 | 0x4, data)); // EMBEDDED | FILE_SYSTEM_OWNED
+             }
+             EntryKind::Compressed(c) => {
+                 let fork = if c.rsrc.is_empty() { NO_RSRC_FORK } else { HAS_RSRC_FORK };
+-                let x = InodeExtra { bsd_flags: UF_COMPRESSED, internal_flags: fork | HAS_UNCOMPRESSED_SIZE, uncompressed_size: e.size };
++                let x = InodeExtra { bsd_flags: e.bsd_flags | UF_COMPRESSED, internal_flags: fork | HAS_UNCOMPRESSED_SIZE, uncompressed_size: e.size };
+                 recs.push(inode(1, None, x));
+                 recs.push(xattr(b"com.apple.decmpfs", 0x2, c.decmpfs.clone())); // EMBEDDED
+                 if !c.rsrc.is_empty() {
+@@ -677,6 +685,10 @@ fn catalog_records(entries: &[FileEntry], paddrs: &[u64], ts: u64) -> Vec<Rec> {
+                 }
+             }
+         }
++        for (name, data) in &e.xattrs {
++            assert!(name.len() < u16::MAX as usize && data.len() <= u16::MAX as usize, "xattr too large: {name}");
++            recs.push(xattr(name.as_bytes(), 0x2, data.clone())); // EMBEDDED
++        }
+     }
+     recs.sort_by_key(|(k, _)| {
+         let hdr = u64::from_le_bytes(k[0..8].try_into().unwrap());
+@@ -722,6 +734,7 @@ impl<'a> ContainerBuilder<'a> {
+         vol_uuid: [u8; 16],
+         timestamp: u64,
+         entries: Vec<FileEntry>,
++        case_insensitive: bool,
+     ) -> Result<Self> {
+         if image.len() < block_count * BLOCK_SIZE as u64 {
+             bail!("image is {} bytes, smaller than {block_count} blocks", image.len());
+@@ -743,7 +756,7 @@ impl<'a> ContainerBuilder<'a> {
+ 
+         // Node counts depend only on record sizes, so a dry run with zero addresses sizes the trees.
+         let zeros = vec![0u64; entries.len()];
+-        let cat_nodes = node_count(&cat_spec(), &catalog_records(&entries, &zeros, timestamp));
++        let cat_nodes = node_count(&cat_spec(), &catalog_records(&entries, &zeros, timestamp, case_insensitive));
+         let ext_nodes = node_count(&extref_spec(0), &extref_records(&entries, &zeros));
+         let omap_nodes = node_count(&omap_spec(0), &omap_recs(&vec![(0, 0); cat_nodes as usize]));
+         let extra_blocks = (cat_nodes - 1) + (ext_nodes - 1) + (omap_nodes - 1);
+@@ -767,6 +780,7 @@ impl<'a> ContainerBuilder<'a> {
+             nx_uuid,
+             vol_uuid,
+             timestamp,
++            case_insensitive,
+             sb_template: vec![],
+             sealed: vec![],
+             paddrs: vec![],
+@@ -855,7 +869,9 @@ impl<'a> ContainerBuilder<'a> {
+         put32(&mut b, 0x20, FS_MAGIC);
+         put32(&mut b, 0x24, 0); // fs_index
+         put64(&mut b, 0x28, 0x2); // features: HARDLINK_MAP_RECORDS
+-        put64(&mut b, 0x38, 0x8); // incompatible: NORMALIZATION_INSENSITIVE only (case-sensitive), as iOS volumes
++        // Case-insensitive (0x1) for the macOS Data volume, or normalization-insensitive
++        // case-sensitive (0x8) as on iOS volumes.
++        put64(&mut b, 0x38, if self.case_insensitive { 0x1 } else { 0x8 });
+         // meta_crypto @0x60: wmcs
+         put16(&mut b, 0x60, 5); // major
+         put16(&mut b, 0x62, 0); // minor
+@@ -910,7 +926,7 @@ impl<'a> ContainerBuilder<'a> {
+ 
+     /// Catalog tree: root at the fixed block, other nodes get virtual oids mapped in the volume omap.
+     fn make_cat_tree(&mut self) -> Vec<(u64, u64)> {
+-        let recs = catalog_records(&self.entries, &self.paddrs, self.timestamp);
++        let recs = catalog_records(&self.entries, &self.paddrs, self.timestamp, self.case_insensitive);
+         let mut maps = vec![(FIRST_VOL_CAT_ROOT_OID, self.l.cat_root)];
+         let nodes = build_tree(&cat_spec(), &recs, &mut || {
+             let oid = self.next_oid;
+diff --git a/src/main.rs b/src/main.rs
+index 418c3bc..e42ebac 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -23,6 +23,7 @@ fn main() -> anyhow::Result<()> {
+             *b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff",
+             1_700_000_000_000_000_000,
+             vec![FileEntry::file_mem("hello.txt", hello)],
++            false,
+         )?;
+         cb.build()?;
+         cb.sealed
+diff --git a/src/reader.rs b/src/reader.rs
+index 60efc37..fcebed5 100644
+--- a/src/reader.rs
++++ b/src/reader.rs
+@@ -234,6 +234,8 @@ pub fn read_root_tree(data: &[u8]) -> Result<Vec<FileEntry>> {
+                 uid: ino.uid,
+                 gid: ino.gid,
+                 mtime_ns: ino.mtime,
++                bsd_flags: ino.bsd_flags,
++                xattrs: Vec::new(),
+                 size: 0,
+             };
+             match d.dtype {
+diff --git a/tests/golden.rs b/tests/golden.rs
+index 376775c..2781d9e 100644
+--- a/tests/golden.rs
++++ b/tests/golden.rs
+@@ -18,7 +18,7 @@ const TS: u64 = 1_788_000_000_123_456_789;
+ const GOLDEN_65536: &str = "fb1858d0111be92328acf4462791031d2646f67a4ba89c5e948edb23f4347c57";
+ 
+ fn e(path: &str, kind: EntryKind, mode: u16, uid: u32, size: u64, mtime: u64) -> FileEntry {
+-    FileEntry { path: path.into(), kind, mode, uid, gid: uid, mtime_ns: mtime, size }
++    FileEntry { path: path.into(), kind, mode, uid, gid: uid, mtime_ns: mtime, bsd_flags: 0, xattrs: Vec::new(), size }
+ }
+ 
+ /// Every entry kind: nested dirs, symlink, a file read from disk, inline and resource-fork
+@@ -61,7 +61,7 @@ fn build(name: &str, blocks: u64) -> (PathBuf, Vec<(u64, u64)>) {
+ 
+     let mut image = Image::new(blocks * 4096);
+     let sealed = {
+-        let mut cb = ContainerBuilder::new(&mut image, blocks, "golden", NX_UUID, VOL_UUID, TS, entries(&disk)).unwrap();
++        let mut cb = ContainerBuilder::new(&mut image, blocks, "golden", NX_UUID, VOL_UUID, TS, entries(&disk), false).unwrap();
+         cb.build().unwrap();
+         cb.sealed.clone()
+     };

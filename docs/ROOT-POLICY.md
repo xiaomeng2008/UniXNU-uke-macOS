@@ -51,7 +51,7 @@ the script learned a `UNIXNU_OPENSSL_PREFIX` override). Both adaptations are rec
 | step | why | consequence here |
 | --- | --- | --- |
 | `kits/VerifiedRoot/tests/check.py`, `tools/verify_image.py` | builds and loads `verified-root.dylib` with `xcrun clang -dynamiclib` | verification is macOS-only; each window's `verification.json` already records its result |
-| `scripts/make-macos-data-seed.py`, `scripts/seed-data-grow.py` | `hdiutil` | a *new* Data seed needs a Mac; the existing one is committed to the workstation at `runtime/data.dbr` |
+| `scripts/make-macos-data-seed.py`, `scripts/seed-data-grow.py` | `hdiutil` | the local scripts still need a Mac; a *new* Data seed can now be built without one via the pure-Linux `build-data-seed.yml` (`ubuntu-latest`, `scripts/linux/data-seed/`), see [`docs/build/BUILD-GITHUB-ACTIONS.md`](build/BUILD-GITHUB-ACTIONS.md). The existing generated seed remains on the workstation at `runtime/data.dbr` |
 | `scripts/build-verified-root-probe.py` | `xcrun clang -target arm64-apple-ios17.0` plus a pinned sheng image | blocked independently of macOS: it refuses this board's images, so `VERIFIED_ROOT_PROBE` stays off |
 | `unixnu build kernel` | needs `xcodebuild` | CI's macOS runner, not a workstation Mac |
 

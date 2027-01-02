@@ -148,7 +148,16 @@ void nw_wifi_link_state(char *text, int size) {
   struct ath12k_dp_link_peer_rate_info info = {};
   ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(ar->ab), state.bssid, &info);
   u32 rate = cfg80211_calculate_bitrate(&info.txrate);
-  nw_mainline_rate_update(state.bssid, rate);
+  unsigned flags = info.txrate.flags;
+  unsigned phy = (flags & RATE_INFO_FLAGS_HE_MCS) ? NW_PHY_HE :
+                 (flags & RATE_INFO_FLAGS_VHT_MCS) ? NW_PHY_VHT :
+                 (flags & RATE_INFO_FLAGS_MCS) ? NW_PHY_HT : NW_PHY_LEGACY;
+  unsigned width = info.txrate.bw == RATE_INFO_BW_160 ? 160 : info.txrate.bw == RATE_INFO_BW_80 ? 80 :
+                   info.txrate.bw == RATE_INFO_BW_40 ? 40 : 20;
+  unsigned gi = (flags & RATE_INFO_FLAGS_HE_MCS)
+      ? (info.txrate.he_gi == NL80211_RATE_INFO_HE_GI_1_6 ? 1600 : info.txrate.he_gi == NL80211_RATE_INFO_HE_GI_3_2 ? 3200 : 800)
+      : (flags & RATE_INFO_FLAGS_SHORT_GI) ? 400 : (flags ? 800 : 0);
+  nw_mainline_rate_update(state.bssid, rate, phy, width, info.txrate.mcs, info.txrate.nss, gi, info.txrate.nss);
   if (info.rssi_comb) {
     int signal = (s8)info.rssi_comb;
     if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map))
@@ -338,9 +347,15 @@ int nw_wifi_step(void) {
   wmi_stuck();
 #endif
   static u64 next_signal;
+  static char last_link[128]; static u64 next_link_log;
   if (nw_wifi_stats.stage >= 4 && lx_now_ms() >= next_signal) {
     next_signal = lx_now_ms() + 1000;
     char link[128]; nw_wifi_link_state(link, sizeof(link));
+    if (link[0] && strcmp(link, last_link) && lx_now_ms() >= next_link_log) {
+      snprintf(last_link, sizeof last_link, "%s", link);
+      next_link_log = lx_now_ms() + 60000;
+      lx_log(6, "wifi: link %s", link);
+    }
     receive_report();
   }
   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;

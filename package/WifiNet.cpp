@@ -81,7 +81,9 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kRadioInfo = 54, kGuardInterval = 55, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103,
+  kMcsVht = 195, kTxNss = 196, kChannelsInfo = 207, kHwSupportedChannels = 254, kMaxNssForAp = 259,
+  kNss = 353,
   kAbortScan = 382, kBeaconScanCache = 390, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
 };
 enum { kScanTypeCached = 3 };
@@ -497,13 +499,47 @@ errno_t if_output(ifnet_t, mbuf_t m) {
 void if_event_stub(ifnet_t, const struct kev_msg *) {}
 
 // ---- Apple80211 ----
-void fill_channel(channel &c, uint32_t mhz) {
+const uint8_t *find_ie(const uint8_t *ies, size_t len, uint8_t id) {
+  for (size_t o = 0; o + 2 <= len;) {
+    const uint8_t l = ies[o + 1];
+    if (o + 2 + l > len) break;
+    if (ies[o] == id) return ies + o;
+    o += 2 + l;
+  }
+  return nullptr;
+}
+// Current operating width of an access point, from VHT Operation (5 GHz) or HT Operation (2.4 GHz).
+uint32_t bss_width_mhz(const nw_bss_info &b) {
+  if (b.freq_mhz >= 4900) {
+    const uint8_t *vht = find_ie(b.ie, b.ie_len, 191);   // WLAN_EID_VHT_OPERATION
+    if (vht && vht[1] >= 5) {
+      if (vht[2] == 2 || vht[2] == 3) return 160;       // 160 MHz, or 80+80 MHz (no separate Apple flag)
+      if (vht[2] == 1) return 80;
+    }
+  }
+  const uint8_t *ht = find_ie(b.ie, b.ie_len, 61);       // WLAN_EID_HT_OPERATION
+  if (ht && ht[1] >= 2 && (ht[3] & 0x04) && (ht[3] & 0x03)) return 40;
+  return 20;
+}
+void fill_channel(channel &c, uint32_t mhz, uint32_t width_mhz) {
   c.version = 1;
   if (mhz < 2407) { c.channel = 0; c.flags = 0; return; }
-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
+  c.flags = 0x80;                                         // active scanning
+  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags |= 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags |= 0x8; }
+  if (width_mhz == 160) c.flags |= 0x800;
+  else if (width_mhz == 80) c.flags |= 0x400;
+  else if (width_mhz == 40) c.flags |= 0x4;
+  else c.flags |= 0x2;
+}
+uint32_t current_width_mhz(const nw_wifi_status &st) {
+  if (st.tx_width_mhz) return st.tx_width_mhz;
+  nw_bss_info b;
+  for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i)
+    if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) return bss_width_mhz(b);
+  return 20;
 }
 void fill_result(scan_result &r, const nw_bss_info &b) {
-  memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
+  memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz, bss_width_mhz(b)); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
   r.beacon_interval = b.beacon_int; r.capability = b.caps; memcpy(r.bssid, b.bssid, 6); r.ssid_length = b.ssid_len; memcpy(r.ssid, b.ssid, 32);
   r.age_ms = b.age_ms; r.elements_length = b.ie_len > sizeof r.elements ? sizeof r.elements : b.ie_len; memcpy(r.elements, b.ie, r.elements_length);
   r.rate_count = 0;
@@ -759,8 +795,10 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
     // APPLE80211_M_DRIVER_AVAILABLE (event 55) before allowing Auto-Join. Because airportd
     // opens its event socket after sheng_wifi_net_start(), re-post event 55 (rate-limited)
     // when airportd queries kOpMode so Auto-Join transitions out of DriverUnavailable.
+    // Stop once the link is up: airportd treats a new DriverAvailable as a reason to
+    // re-evaluate/join, and repeating it forever causes spontaneous re-joins.
     static uint64_t lastAvailAt;
-    if (gPower) {
+    if (gPower && st.state != NW_STA_UP) {
       const uint64_t now = mach_absolute_time();
       uint64_t next = 0;
       clock_interval_to_deadline(15000, kMillisecondScale, &next);
@@ -773,19 +811,52 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
   }
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16, kernelBuf);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, 0, kernelBuf);
-  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot/preamble, WPA2, WME, SGI-20, scan completion (22), multi-scan (46)
+  case kCardCaps: {   // 23-byte raw bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot/preamble, WPA2, WME, SGI-20, scan completion (22), multi-scan (46), HE (143)
     static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 22, 46 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
-    return answer_bytes(rq, out.raw, 12, kernelBuf); }
-  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12, kernelBuf);
+    out.raw[17] |= 0x80;   // WCLDeviceConfiguration::isHeSupported (capability bit 143)
+    return answer_bytes(rq, out.raw, 23, kernelBuf); }
+  case kPhyMode: {
+    // APPLE80211_MODE_*: auto, 11a, 11b, 11g, 11n, 11ac (0x80), 11ax (0x100).  Turbo modes are not implemented.
+    static const uint32_t supported = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | 0x100;
+    uint32_t active = 0;
+    if (st.state == NW_STA_UP) {
+      switch (st.tx_phy) {
+      case NW_PHY_HE: active = 0x100; break;
+      case NW_PHY_VHT: active = 0x80; break;
+      case NW_PHY_HT: active = 0x10; break;
+      case NW_PHY_LEGACY: active = st.freq_mhz >= 4900 ? 0x2 : 0x8; break;
+      default: active = 0; break;
+      }
+    }
+    w[0] = 1; w[1] = supported; w[2] = active; return copy_out(rq, w, 12, kernelBuf); }
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len, kernelBuf);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6, kernelBuf);
-  case kChannel: if (st.state < NW_STA_AUTH || !st.freq_mhz) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16, kernelBuf);
+  case kChannel: if (st.state < NW_STA_AUTH || !st.freq_mhz) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz, current_width_mhz(st)); return copy_out(rq, w, 16, kernelBuf);
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4, kernelBuf); }
-  case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0, kernelBuf);
+  case kRate: {
+    // struct apple80211_rate_data: version, num_radios, rate[APPLE80211_MAX_RADIO] in Mbps.
+    const uint32_t mbps = st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0;
+    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = static_cast<int32_t>(mbps); return 0; }
+    if (rq.req_len == sizeof(uint32_t)) return copy_out(rq, &mbps, sizeof mbps, kernelBuf);
+    uint32_t rd[2 + 4] = { 1, 1, mbps, 0, 0, 0 };
+    return copy_out(rq, rd, sizeof rd, kernelBuf); }
+  case kGuardInterval: return answer_value(rq, st.state == NW_STA_UP ? st.tx_gi_ns : 0, kernelBuf);
+  case kMcs: return answer_value(rq, st.state == NW_STA_UP ? static_cast<uint32_t>(st.tx_mcs) : 0u, kernelBuf);
+  case kMcsVht: {
+    // struct apple80211_mcs_vht_data: version, index, nss, bandwidth (MHz), guard interval (ns).
+    const uint32_t mcs = st.state == NW_STA_UP ? static_cast<uint32_t>(st.tx_mcs) : 0u;
+    const uint32_t nss = st.state == NW_STA_UP ? static_cast<uint32_t>(st.tx_nss) : 0u;
+    const uint32_t v[5] = { 1, mcs, nss,
+                            st.state == NW_STA_UP ? st.tx_width_mhz : 0, st.state == NW_STA_UP ? st.tx_gi_ns : 0 };
+    return copy_out(rq, v, sizeof v, kernelBuf); }
+  // These single-value GETs are issued both as 0-byte scalar queries (answer in req_val) and with a
+  // caller buffer ({version, value}).  answer_value() answers each form.
+  case kTxNss: case kNss: return answer_value(rq, st.state == NW_STA_UP ? static_cast<uint32_t>(st.tx_nss) : 0u, kernelBuf);
+  case kMaxNssForAp: return answer_value(rq, st.state == NW_STA_UP ? static_cast<uint32_t>(st.ap_nss) : 0u, kernelBuf);
   case kTxPower: return answer_value(rq, 15, kernelBuf);
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN6750"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256, kernelBuf); }
   case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3, kernelBuf); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
@@ -793,7 +864,15 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
     static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
-    for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
+    for (uint16_t f : known) {
+      fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f, 20);
+      // Per-primary-channel capabilities: 2.4 GHz 40 MHz; 5 GHz 36-48 also 160 MHz (the 36-64 block),
+      // 149-161 80 MHz, 165 20 MHz only.
+      if (f >= 4900 && f <= 5240) out.chans.list[n].flags |= 0x4 | 0x400 | 0x800;
+      else if (f >= 5745 && f <= 5805) out.chans.list[n].flags |= 0x4 | 0x400;
+      else if (f < 4900) out.chans.list[n].flags |= 0x4;
+      n++;
+    }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans, kernelBuf); }
   case kScanResult: case kBeaconScanCache: {
     const bool beacon = type == kBeaconScanCache;
@@ -831,6 +910,7 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
       fill_result(out.res, b); out.res.rssi = st.signal_dbm;
+      fill_channel(out.res.ch, b.freq_mhz, current_width_mhz(st));
       out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? st.signal_dbm + 95 : 0;
       const bool extended = rq.req_len >= kBeaconResultSize;
       if (extended) {

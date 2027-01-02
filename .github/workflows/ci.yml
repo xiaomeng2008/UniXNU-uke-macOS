@@ -19,7 +19,7 @@ on:
       - 'package/**'
       - 'patches/**'
       - 'scripts/**'
-      - 'docs/MACOS-BUILD.md'
+      - 'docs/build/MACOS-BUILD.md'
       - '.github/workflows/**'
   workflow_dispatch:
 

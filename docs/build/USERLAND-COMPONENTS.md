@@ -1,7 +1,7 @@
 # On-Device Userland Components (体检与修复)
 
 刷入 `boot.img` + `vendor_boot.img` 不会自动安装全部用户态组件。本仓库用
-[`userland-components.json`](../userland-components.json) 记录每个组件应安装的文件、
+[`userland-components.json`](../../userland-components.json) 记录每个组件应安装的文件、
 launchd 服务、源码/构建位置与修复命令，并提供体检脚本让使用者（或其 AI Agent）
 直接知道“缺了什么、怎么补”。
 

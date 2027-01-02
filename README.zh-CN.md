@@ -6,7 +6,7 @@
 >
 > **特别致谢**：衷心感谢 [**@Allenwdk**](https://github.com/Allenwdk) 在 [`Allenwdk/UniXNU-uke`](https://github.com/Allenwdk/UniXNU-uke)、[`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) 与 [`Allenwdk/uefi-uke`](https://github.com/Allenwdk/uefi-uke) 上的开创性工作与持续开源贡献，以及 [**UniXNU**](https://github.com/UniXNU/UniXNU) 上游团队的底层架构支撑。
 
-[English (README.md)](README.md) · [AI Agent 指南 (AGENTS.md)](AGENTS.md) · [🌟 云端构建主推指南](docs/BUILD-GITHUB-ACTIONS.md) · [WSL2 构建指南](docs/BUILD-WSL.md) · [macOS 本地构建指南](docs/BUILD-MACOS-LOCAL.md) · [UniXNU 官方构建文档](https://unixnu.com/zh/building)
+[English (README.md)](README.md) · [AI Agent 指南 (AGENTS.md)](AGENTS.md) · [🌟 云端构建主推指南](docs/build/BUILD-GITHUB-ACTIONS.md) · [WSL2 构建指南](docs/build/BUILD-WSL.md) · [macOS 本地构建指南](docs/build/BUILD-MACOS-LOCAL.md) · [双系统共存指南](docs/DUALBOOT.md) · [UniXNU 官方构建文档](https://unixnu.com/zh/building)
 
 > [!IMPORTANT]
 > **不分发任何私有二进制资产**：本仓库仅包含开源板级配置、设备树、驱动/探针代码、构建脚本与补丁。Apple IPSW / KDK / trust cache / Data seed 以及高通签名固件（`gen71100`、modem、ADSP、WCN6750、蓝牙、传感器配置）必须由用户自行从设备或官方渠道本地提取，绝不提交至仓库。
@@ -33,16 +33,16 @@
 | **音频、Wi-Fi、AWDL 与蓝牙** | ✅ 真机实证 | 4×FS19xx 内建四扬声器（`LPAIF_VA` 4ch TDM）+ WCD939x SoundWire 内建麦（`48 kHz`，~30 ms 低延迟）+ WCN6750（`ath11k` AHB WB-IS 一致性 DMA，`awdl0` 在线，开机自动绑定原生 Wi-Fi 零 `DHCP-en0` 抢占）+ `QcaBluetooth`（3 Mbaud 蓝牙音频） |
 | **磁吸键盘套、原生触控板与电源管理** | ✅ 真机实证 | `nanosic,803` / `WN8030`（`MCU_Upgrade.bin` `82,740 B` + 国行 `devauth` TA `147,544 B` 迁入 `__UNIXNU_RO,__firmware` 零掉线）+ 原生 `AppleMultitouchDriver` 120 Hz 触控板 + 真深度休眠 / 磁吸合盖唤醒 + 正常重启、拔线关机与快充 |
 | **图形化授权、SEP AppVault 与 Gunyah EL2 虚拟化** | ✅ 真机实证 | Fail-Closed `MinimalAppleACM`（`acm=3`）+ `MinimalAppleSEP`（`sep=3`，QTEE + UFS RPMB + 非特权 UID 隔离 AppVault `UXP3`）+ `AppleKeyStoreState@2051df3` + `UkeGunyahService` ABI v2（`gunyah-probe=1`，按需 2 GiB 伪 CMA，16K macOS 内直启 4K ARM64 Linux SMP / Docker / `Gunyah-VK`） |
-| **纯 Linux 8 分钟免排队 CI + 国行流式固件 + 无线 OTA** | ✅ **Run `52504140963`** | **`build-kernel-linux.yml`**（`ubuntu-latest` + `iig.cpp` `OSMemberFunctionCast` PAC 重签 + 自动 `arm64e ptrauth` 门禁 + 16K 契约门禁 + Ed25519 签名，**8 分钟零排队**）+ `fetch-xiaomi-firmware.yml` 默认国行 `OS2.0.8.0.VOZCNXM`（`v3-cn`）HTTP Range 流式提固件 + 独立 `build-nativemetal-v2.yml` / `build-apple-auth-store.yml` + 配套 [`UniXNU-Updater`](https://github.com/TongHuaQWQ/UniXNU-Updater) |
+| **纯 Linux 8 分钟免排队 CI + 国行流式固件 + 无线 OTA** | ✅ **Run `52504140963`** | **`build-kernel-linux.yml`**（`ubuntu-latest` + `iig.cpp` `OSMemberFunctionCast` PAC 重签 + 自动 `arm64e ptrauth` 门禁 + 16K 契约门禁 + Ed25519 签名，**8 分钟零排队**）+ `fetch-xiaomi-firmware.yml` 默认国行 `OS2.0.8.0.VOZCNXM`（`v3-cn`）HTTP Range 流式提固件 + 独立 `build-nativemetal-v2.yml` / `build-data-seed.yml` / `build-apple-auth-store.yml` + 配套 [`UniXNU-Updater`](https://github.com/TongHuaQWQ/UniXNU-Updater) |
 
 ---
 
 ## 2. 出包与编译教程（主推云端纯 Linux / WSL2 / macOS 本地）
 
 > **详细防跳步完整指南（含强制拉最新代码、高通固件流式提取、跳过首次欢迎页与用户态补齐）**：
-> - 🌟 **[GitHub Actions 纯 Linux 云端构建（主推首选，8 分钟零排队）](docs/BUILD-GITHUB-ACTIONS.md)**
-> - **[Windows WSL2 (Ubuntu) 本地构建方案](docs/BUILD-WSL.md)**
-> - **[macOS (Xcode) 本地构建方案](docs/BUILD-MACOS-LOCAL.md)**
+> - 🌟 **[GitHub Actions 纯 Linux 云端构建（主推首选，8 分钟零排队）](docs/build/BUILD-GITHUB-ACTIONS.md)**
+> - **[Windows WSL2 (Ubuntu) 本地构建方案](docs/build/BUILD-WSL.md)**
+> - **[macOS (Xcode) 本地构建方案](docs/build/BUILD-MACOS-LOCAL.md)**
 
 本仓库采用**内核与 GPU 驱动解耦**的双工作流架构，支持三种出包方式：
 
@@ -55,11 +55,13 @@
    - **纯 Linux 引擎（默认推荐，~8 分钟零排队，真机全功能实证 Run `52504140963`）**：Actions → **`build-uke-kernel-linux`** → Run workflow，产出 **`uke-kernel-min-linux`**（含 `kernel.macho`、`kernel.macho.sha256`、可选 Ed25519 `kernel.macho.sig`、`native/native.macho`、`kernel.json`）。
    - **macOS 原生引擎（备选）**：Actions → **`build-uke-kernel-min`** → Run workflow，产出同结构 **`uke-kernel-min`**。
    - 常用参数：`defconfig=uke-macos_defconfig`、`core_repository=TongHuaQWQ/UniXNU`、`core_ref=macos`、`skip_prelink=false`、`ram_sku=auto`（`auto`/`8g`/`12g` 产出同一份 8 GB 为主、自适应兼容 12 GB 的通用 16K 内核）、`include_apple_auth_store=false`（默认关闭，不拖慢内核出包）。
-   - **8+128 GB 机型说明**：直接复用同一份通用 16K 内核与 UEFI（驱动会自动识别 UFS 3.1 并回退 Legacy 单队列，不干扰 8+256 GB 主设备），**首次建盘只需通过 Actions → `build-uke-data-seed` 将 `data_gib` 设为 `80`**（勿用默认 `192`），详见 [`AGENTS.md §3.6`](AGENTS.md#36-storage-architecture-256-gb-ufs-40-primary-8128-gb-ufs-31-auto-compatible)。
-3. **独立编译 GPU 插件**（Actions → **`build-nativemetal-v2`** → Run workflow）：
-   - 留空参数即自动按 `feeds.toml` 锁定编译 **`TongHuaQWQ/NativeMetal@7035cd1`**（Adreno 732 V3b HW-VSC + PR #102 Mesa `ir3_spill` 修复）+ pinned Mesa `85fda3b36405`。
+   - **8+128 GB 机型说明**：直接复用同一份通用 16K 内核与 UEFI（驱动会自动识别 UFS 3.1 并回退 Legacy 单队列，不干扰 8+256 GB 主设备），**首次建盘只需通过 Actions → `build-uke-data-seed` 将 `data_gib` 设为 `80`**（勿用默认 `192`），详见 [`docs/build/STORAGE-128GB-UFS31.md`](docs/build/STORAGE-128GB-UFS31.md)；该工作流现已运行于 `ubuntu-latest`，无需 macOS runner。
+3. **独立编译 GPU 插件**（Actions → **`build-nativemetal-v2`** → Run workflow，运行于 `ubuntu-latest`）：
+   - 留空参数即自动按 `feeds.toml` 锁定编译 **`TongHuaQWQ/NativeMetal@7035cd1`**（Adreno 732 V3b HW-VSC + PR #102 Mesa `ir3_spill` 修复）+ pinned Mesa `85fda3b36405`；工作流会现场下载固定校验和的 macOS SDK，并用 Linux Mach-O 工具链交叉编译，无需 macOS runner。
    - 几分钟即可在 Artifacts 下载 **`uke-nativemetal-v2`**（`NativeAdrenoMetalV2.bundle` + SHA-256），**后续仅升级 GPU 驱动时无需重编内核**。
-4. **⛔ 首次进系统必装配套软件与全部用户态组件（新手 & AI 切勿跳过！）**：
+4. **首次装机生成 APFS Data Seed**（Actions → **`build-data-seed.yml`** → Run workflow，运行于 `ubuntu-latest`，无需 macOS runner / `hdiutil`）：
+   - 按存储容量设置 **`data_gib=80`**（128 GB）、**`192`**（256 GB）或 **`400`**（512 GB）；纯 Linux 工作流会按 HTTP Range 读取 OS 成员、用固定版本 `ipsw` 解密 AEA、通过 `scripts/linux/data-seed/` 生成大小写不敏感的 APFS `Data` 卷，并打包为 **`uke-macos-data-seed-<size>g`**（`data.dbr`）。详见 [`docs/build/BUILD-GITHUB-ACTIONS.md`](docs/build/BUILD-GITHUB-ACTIONS.md) §4。
+5. **⛔ 首次进系统必装配套软件与全部用户态组件（新手 & AI 切勿跳过！）**：
    > 刷入 `boot.img` + `vendor_boot.img` **不会自动安装用户态组件**，跳过此步会导致四向旋转失效、GUI 管理员密码验证失败、无 Apple ID/App Store 或 Safari 无法打开。
    - **必装软件 ① — [`UniXNU Updater.app`](https://github.com/TongHuaQWQ/UniXNU-Updater/releases)**：下载 `UniXNU-Updater-macos-arm64.zip` 解压拖入 `/Applications/`，打开后一键安装 **Apple ID / App Store / iCloud 套件**、全部热更用户态组件，并自动接收后续内核与 `UniXNU Doctor` 无线 OTA 更新。
    - **必装软件 ② — [`UniXNU Doctor.app`](https://github.com/TongHuaQWQ/UniXNU-Doctor/releases)**（也可在 `UniXNU Updater` 中直接收到并一键安装）：打开自动执行 **20 项全栈深度自检**（含高通私有固件、LaunchDaemon 实际加载态、Safari `AppCryptex` 挂载与交互硬件测试），若缺驱动或用户态组件，一键导出脱敏诊断包与 **给 AI 的补全教程**。
@@ -74,7 +76,7 @@
 
 ### 2.2 方式二：使用 AI Agent 一键辅助出包（Antigravity / Claude Code / Codex / Cursor）
 
-本仓库已内置面向 AI Agent 的完整工程指南 [**AGENTS.md**](AGENTS.md)（包含架构图、CI/本地完整构建命令、校验脚本与 Apple `ld64` / Mesa 排坑手册）。克隆本仓库后，直接对你的 AI Agent 说：
+本仓库已内置精简的 AI Agent 入口指南 [**AGENTS.md**](AGENTS.md)（执行门禁、硬规则与文档索引），详细的 CI/本地构建步骤、排坑手册与各 SKU 说明均位于 `docs/`。克隆本仓库后，直接对你的 AI Agent 说：
 
 > 请先阅读本仓库的 `AGENTS.md`、`board.toml`、`feeds.toml` 和 `proprietary-files.txt`，然后帮我选择【GitHub Actions 云端编译】或【本地编译】完成小米平板 7 (`uke`) 原生 16K macOS 27.3 的内核与 `NativeAdrenoMetalV2` 出包（注意不要向 Git 提交任何私有固件或密钥）。
 
@@ -86,7 +88,7 @@
 
 #### 环境与前提准备
 
-1. **宿主机**：macOS（推荐 Apple Silicon，已装 Xcode CLT + `brew install cmake ninja unifdef llvm mtools dtc`）或 Linux（配合 UniXNU 交叉工具链 `scripts/linux/setup-toolchain.py`；首次生成/扩容根镜像 `seed-data-grow` 需在 macOS 上使用 `hdiutil`）。
+1. **宿主机**：macOS（推荐 Apple Silicon，已装 Xcode CLT + `brew install cmake ninja unifdef llvm mtools dtc`）或 Linux（配合 UniXNU 交叉工具链 `scripts/linux/setup-toolchain.py`；本地 Data seed 扩容脚本 `seed-data-grow` 仍需 macOS `hdiutil`，云端生成/扩容用 `build-data-seed.yml`，无需 Mac）。
 2. **已解 BL 锁的小米平板 7 / POCO Pad X1 (`uke`)**，并**提前完整备份原厂分区**（至少保留原厂 `boot_a.img` 与 `vendor_boot_a.img` 用于救砖与回退 Android）。
 3. **本机私有输入**（写入 `.gitignore` 忽略的 `UniXNU/unixnu.local.toml` 和 `UniXNU-uke-macOS/local.toml`）：
    - macOS 27.3 (`26C5035r`) IPSW / 解压后的 `kernelcache` 与系统 trust cache
@@ -135,7 +137,7 @@ git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
    ./unixnu tree -D ../UniXNU-uke-macOS
    ./unixnu build kernel -D ../UniXNU-uke-macOS
    ```
-4. 本地独立编译 `NativeAdrenoMetalV2.bundle`（macOS 宿主机）：
+4. 本地独立编译 `NativeAdrenoMetalV2.bundle`（Linux / macOS；也可直接使用 Actions 的 `ubuntu-latest` 工作流 `build-nativemetal-v2.yml`）：
    ```sh
    python3 ~/unixnu-work/UniXNU-uke-macOS/scripts/build-nativemetal-v2.py \
      --source /path/to/NativeMetal \
@@ -143,7 +145,7 @@ git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
      --mesa-build /tmp/build-mesa \
      --output /tmp/out-nmv2
    ```
-   > `NativeAdrenoMetalV2` 是纯用户态插件，**无需合入 XNU 内核**。在开启原生 AMFI 的系统上更新它只需将其重新打入 `gpuaddon` 并把新 CDHash 写入 `owner-trust.bundle` 后重打包 `vendor_boot` 即可。
+   > `NativeAdrenoMetalV2` 是纯用户态插件，**无需合入 XNU 内核**。在开启原生 AMFI 的系统上更新它只需将其重新打入 `gpuaddon` 并把新 CDHash 写入 `owner-trust.bundle` 后重打包 `vendor_boot` 即可。Linux 本地构建需按 `docs/build/BUILD-GITHUB-ACTIONS.md` §2 准备 SDK/Mach-O 工具链并向脚本传入 `--sdk`/`--ldid`（或 `NATIVEMETAL_SDK`/`LDID`）。
 
 ### 2.4 编译配套 UEFI `boot.img`（16K 32 MiB 对齐）
 
@@ -238,7 +240,7 @@ python3 scripts/check-userland-components.py --json     # 给 AI Agent 解析
 首次安装/修复也可以一条命令完成（热安装，无需重启）：
 `sudo python3 scripts/install-userland-components.py --apply`；OTA 清单在
 `ota-changelog.json` 的 `userland_updates` 中（raw 文件 + SHA-256 + Ed25519，无需 Release）。
-[docs/USERLAND-COMPONENTS.md](docs/USERLAND-COMPONENTS.md)。
+[docs/build/USERLAND-COMPONENTS.md](docs/build/USERLAND-COMPONENTS.md)。
 
 ### 3.4 常用内核实时遥测与充电上限控制（`sysctl`）
 

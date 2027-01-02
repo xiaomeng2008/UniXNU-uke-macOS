@@ -131,8 +131,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--output', type=Path, default=OUT / 'userdata-root.img')
     parser.add_argument('--volumes', type=Path, default=VOLUMES, help='directory holding the two dmg members')
+    parser.add_argument('--partition', default='userdata',
+                        help='target LUN 0 GPT partition name (default: userdata; e.g. macos for dual-boot)')
+    parser.add_argument('--partition-bytes', type=int, default=USERDATA_BYTES,
+                        help='target partition capacity in bytes (default: 256 GB userdata size)')
     parser.add_argument('--dry-run', action='store_true', help='check sizes and source hashes only')
     args = parser.parse_args()
+
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,31}', args.partition):
+        raise SystemExit(f'Refusing: invalid GPT partition name {args.partition!r}')
+    if args.partition_bytes <= 0:
+        raise SystemExit('Refusing: --partition-bytes must be positive')
 
     sources = []
     for name, member in WINDOWS:
@@ -145,9 +154,10 @@ def main():
         layout.append((name, cursor, size))
         cursor += (size + MIB - 1) // MIB * MIB
     image_bytes = cursor
-    print(f'image {image_bytes} bytes ({image_bytes / 2**30:.2f} GiB); userdata holds {USERDATA_BYTES} bytes')
-    if image_bytes > USERDATA_BYTES:
-        raise SystemExit('Refusing: the image is larger than the userdata partition')
+    print(f'image {image_bytes} bytes ({image_bytes / 2**30:.2f} GiB); '
+          f'{args.partition} holds {args.partition_bytes} bytes ({args.partition_bytes / 2**30:.2f} GiB)')
+    if image_bytes > args.partition_bytes:
+        raise SystemExit(f'Refusing: the image is larger than the {args.partition} partition')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     for name, dmg, record in sources:
         got = sha256_file(dmg)
@@ -189,7 +199,9 @@ def main():
               'image_bytes': image_bytes, 'image_sha256': sha256_file(args.output),
               'manifest_sha256': hashlib.sha256(bytes(header)).hexdigest(),
               'windows': [{'name': n, 'offset': o, 'size': s, 'sha256': d.hex()} for n, o, s, d in entries],
-              'userdata_bytes': USERDATA_BYTES, 'flash_command': f'fastboot flash userdata {args.output.name}'}
+              'partition': args.partition, 'partition_bytes': args.partition_bytes,
+              'userdata_bytes': args.partition_bytes,
+              'flash_command': f'fastboot flash {args.partition} {args.output.name}'}
     args.output.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 

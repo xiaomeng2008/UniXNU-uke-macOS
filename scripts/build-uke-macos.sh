@@ -26,7 +26,7 @@ TREE=$CORE/out/uke/tree
 say() { printf '\n== %s\n' "$*"; }
 need() {
   command -v "$1" >/dev/null 2>&1 || {
-    printf 'missing %s; install Xcode and the Homebrew tools from docs/MACOS-BUILD.md\n' "$1" >&2
+    printf 'missing %s; install Xcode and the Homebrew tools from docs/build/MACOS-BUILD.md\n' "$1" >&2
     exit 1
   }
 }

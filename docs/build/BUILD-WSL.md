@@ -1,11 +1,11 @@
 # Windows WSL2 (Ubuntu) 本地构建方案
 
-> **重要建议**：如果你只是想为小米平板 7 (`uke`) 出包或更新，**请优先使用 [`docs/BUILD-GITHUB-ACTIONS.md`](BUILD-GITHUB-ACTIONS.md)（纯 Linux 云端 8 分钟零排队，零环境踩坑）**。
+> **重要建议**：如果你只是想为小米平板 7 (`uke`) 出包或更新，**请优先使用 [`docs/build/BUILD-GITHUB-ACTIONS.md`](BUILD-GITHUB-ACTIONS.md)（纯 Linux 云端 8 分钟零排队，零环境踩坑）**。
 > 仅当你需要在 Windows 电脑本地修改内核代码、离线调试或自建 `kernel.macho` 时，再使用本 WSL2 方案。
 >
 > **⚠️ 能力边界（AI 必须先告知用户）**：
 > - WSL2 可以完成：**高通固件流式提取、16K XNU 内核交叉编译、重包 `vendor_boot.img`**。
-> - WSL2 **不能**直接生成 macOS `data.dbr`（需 `hdiutil`，请用 GitHub Actions `build-data-seed.yml`），也**不能**替代平板侧用户态组件安装！
+> - macOS `data.dbr` 建议直接通过 GitHub Actions **`build-data-seed.yml`** 生成（`ubuntu-latest` 纯 Linux 云端构建，无需 Mac / `hdiutil`）；仓库内 `scripts/linux/data-seed/` 是同一套纯 Linux 构建器源码。WSL2 **不能**替代平板侧用户态组件安装！
 
 ---
 
@@ -203,7 +203,7 @@ ls -lh out/uke/macos-27.3-uke/uke-macos_defconfig/kernel/kernel.macho
 ```
 
 ### 将 `kernel.macho` 合入现有 `vendor_boot.img` 并在 Windows 下刷入备用槽
-1. 使用 `AGENTS.md §5.4 Option 2` 的 Python 重包脚本，把 `kernel.macho` 打进你平板导出的一份健康 `vendor_boot_base.img` → 生成 `vendor_boot_new.img`（自动重算 `__fips_hmacs` + LZMA 压缩，保留你的 `adt`/`vroot`/`gpuaddon`/`trustcache`）。
+1. 使用 [`docs/build/VENDOR-BOOT-REPACK.md`](VENDOR-BOOT-REPACK.md) Option 2 的 Python 重包脚本，把 `kernel.macho` 打进你平板导出的一份健康 `vendor_boot_base.img` → 生成 `vendor_boot_new.img`（自动重算 `__fips_hmacs` + LZMA 压缩，保留你的 `adt`/`vroot`/`gpuaddon`/`trustcache`）。
 2. **WSL2 刷机防踩坑**：不要在 WSL2 里折腾 `usbipd` 透传 Fastboot，直接把 `vendor_boot_new.img` 拷到 Windows 目录（例如 `cp vendor_boot_new.img /mnt/c/uke-flash/`），在 **Windows PowerShell / CMD** 下刷入**备用槽**（如当前是 A 槽就刷 B 槽）：
    ```powershell
    fastboot flash vendor_boot_b C:\uke-flash\vendor_boot_new.img
@@ -217,7 +217,7 @@ ls -lh out/uke/macos-27.3-uke/uke-macos_defconfig/kernel/kernel.macho
 
 > **⚠️ 防用户态补丁丢失铁律**：本地编译内核并重包 `vendor_boot.img` **完全不包含用户态组件**！
 > 无论你是首次装机还是本地编译更新，进系统后**必须**完成：
-> 1. **跳过 Setup Assistant 欢迎页面直进桌面**，且 AI **必须先向用户询问管理员密码、时区与地区语言**，再执行 [`docs/BUILD-GITHUB-ACTIONS.md` Step 3](BUILD-GITHUB-ACTIONS.md#-step-3首次进系统跳过欢迎页面直进桌面--询问地区时间管理员密码ai-必做)。
+> 1. **跳过 Setup Assistant 欢迎页面直进桌面**，且 AI **必须先向用户询问管理员密码、时区与地区语言**，再执行 [`docs/build/BUILD-GITHUB-ACTIONS.md` Step 3](BUILD-GITHUB-ACTIONS.md#-step-3首次进系统跳过欢迎页面直进桌面--询问地区时间管理员密码ai-必做)。
 > 2. **强制补齐并体检用户态组件**（旋转、SEP 密码同步、灵动岛、Gunyah）并**必装 `UniXNU Updater.app` 与 `UniXNU Doctor.app`**：
 >    ```sh
 >    sudo python3 scripts/install-userland-components.py --apply

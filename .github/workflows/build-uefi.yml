@@ -79,6 +79,10 @@ jobs:
           PY
           grep -n 'BLOCK_SIZE' drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
           cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
+          # Apply 16 KiB 32 MiB L2 block alignment (patches/exp-16k/darwinboot-32mb-block.patch):
+          # 16 KiB XNU start.s requires PhysicalBase % 32 MiB == Kernel.Base % 32 MiB (0x1004000).
+          python3 -c 'from pathlib import Path; [p.write_text(p.read_text().replace("#define BLOCK_SIZE   SIZE_2MB", "#define BLOCK_SIZE   SIZE_32MB").replace("#define BLOCK_SIZE SIZE_2MB", "#define BLOCK_SIZE SIZE_32MB")) for p in (Path("drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c"), Path("package/DarwinBootPkg/Driver/DarwinBoot.c"))]; assert all("SIZE_32MB" in p.read_text() for p in (Path("drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c"), Path("package/DarwinBootPkg/Driver/DarwinBoot.c")))'
+          grep -n "BLOCK_SIZE" package/DarwinBootPkg/Driver/DarwinBoot.c
           ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
 
       - name: Check out uefi-uke with submodules
@@ -197,7 +201,7 @@ jobs:
         run: |
           if [ -n "${OTA_SIGNING_KEY:-}" ] && [ -f out-uefi/boot-uke-unified.img ]; then
             python3 -c 'import cryptography' 2>/dev/null || python3 -m pip install --quiet cryptography
-            python3 scripts/sign-ota.py sign-file \
+            python3 UniXNU-uke/scripts/sign-ota.py sign-file \
               --key-env OTA_SIGNING_KEY \
               --in out-uefi/boot-uke-unified.img \
               --out out-uefi/boot-uke-unified.img.sig

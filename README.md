@@ -6,7 +6,7 @@
 >
 > **Special Thanks:** Deep thanks to [**@Allenwdk**](https://github.com/Allenwdk) for pioneering and maintaining [`Allenwdk/UniXNU-uke`](https://github.com/Allenwdk/UniXNU-uke), [`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common), and [`Allenwdk/uefi-uke`](https://github.com/Allenwdk/uefi-uke), as well as the upstream [**UniXNU**](https://github.com/UniXNU/UniXNU) project.
 
-[中文文档 (README.zh-CN.md)](README.zh-CN.md) · [AI Agent Guide (AGENTS.md)](AGENTS.md) · [🌟 Cloud Linux CI Guide](docs/BUILD-GITHUB-ACTIONS.md) · [WSL2 Guide](docs/BUILD-WSL.md) · [macOS Local Guide](docs/BUILD-MACOS-LOCAL.md) · [UniXNU Building Guide](https://unixnu.com/building)
+[中文文档 (README.zh-CN.md)](README.zh-CN.md) · [AI Agent Guide (AGENTS.md)](AGENTS.md) · [🌟 Cloud Linux CI Guide](docs/build/BUILD-GITHUB-ACTIONS.md) · [WSL2 Guide](docs/build/BUILD-WSL.md) · [macOS Local Guide](docs/build/BUILD-MACOS-LOCAL.md) · [Dual-Boot Guide (ZH)](docs/DUALBOOT.md) · [UniXNU Building Guide](https://unixnu.com/building)
 
 > [!IMPORTANT]
 > **No Proprietary Assets Distributed:** This repository contains **only** board configuration, device trees, open-source drivers/probes, build scripts, and patches. Apple IPSW / KDK / trust cache / Data seed and Qualcomm signed firmware binaries (`gen71100`, modem, ADSP, WCN6750, sensors) must be supplied locally from your own device/Apple downloads and are never committed to any repository.
@@ -32,16 +32,16 @@
 | **Audio, Mic, Wi-Fi, AWDL & BT** | ✅ **Hardware-verified** | 4×FS19xx quad speakers (`LPAIF_VA` 4ch TDM) + WCD939x SoundWire mic (`48 kHz`, ~30 ms latency) + WCN6750 (`ath11k` AHB WB-IS coherent DMA, `awdl0` active, native Wi-Fi DHCP without `DHCP-en0` hijack) + `QcaBluetooth` (3 Mbaud BT audio) |
 | **Keyboard Cover, Trackpad & Power** | ✅ **Hardware-verified** | `nanosic,803` / `WN8030` (`MCU_Upgrade.bin` `82,740 B` + CN `devauth` TA `147,544 B` in `__UNIXNU_RO,__firmware`, zero 60 s disconnects) + `UkeMagicTrackpad` (`120.0 Hz` native `AppleMultitouchDriver`) + true deep sleep, magnetic lid sleep/wake, clean reboot, power-off & fast charging |
 | **GUI Auth, SEP AppVault & Gunyah EL2 VMM** | ✅ **Hardware-verified** | Fail-Closed `MinimalAppleACM` (`acm=3`) + `MinimalAppleSEP` (`sep=3`, QTEE + UFS RPMB + UID-isolated AppVault `UXP3`) + `AppleKeyStoreState@2051df3` + `UkeGunyahService` ABI v2 (`gunyah-probe=1`, 2 GiB on-demand CMA, 16K host → 4K ARM64 Linux SMP / Docker / `Gunyah-VK`) |
-| **8-Min Zero-Queue Linux CI + Streaming CN Firmware + OTA** | ✅ **Run `52504140963`** | **`build-kernel-linux.yml`** (`ubuntu-latest` + `iig.cpp` `OSMemberFunctionCast` PAC re-sign + automated `arm64e ptrauth` gate + mandatory 16K gate + Ed25519 signing, **~8 min zero queue**) + `fetch-xiaomi-firmware.yml` streaming CN ROM `OS2.0.8.0.VOZCNXM` (`v3-cn`) + standalone `build-nativemetal-v2.yml` / `build-apple-auth-store.yml` + [`UniXNU-Updater`](https://github.com/TongHuaQWQ/UniXNU-Updater) |
+| **8-Min Zero-Queue Linux CI + Streaming CN Firmware + OTA** | ✅ **Run `52504140963`** | **`build-kernel-linux.yml`** (`ubuntu-latest` + `iig.cpp` `OSMemberFunctionCast` PAC re-sign + automated `arm64e ptrauth` gate + mandatory 16K gate + Ed25519 signing, **~8 min zero queue**) + `fetch-xiaomi-firmware.yml` streaming CN ROM `OS2.0.8.0.VOZCNXM` (`v3-cn`) + standalone `build-nativemetal-v2.yml` / `build-data-seed.yml` / `build-apple-auth-store.yml` + [`UniXNU-Updater`](https://github.com/TongHuaQWQ/UniXNU-Updater) |
 
 ---
 
 ## 2. Build & Packaging Guide (Cloud Linux CI / WSL2 / macOS Local)
 
 > **Step-by-step anti-skip guides (mandatory latest pull, Actions-style Qualcomm firmware extraction, skip Setup Assistant + locale/timezone/password prompt, mandatory userland check)**:
-> - 🌟 **[GitHub Actions Pure Linux Cloud Build (Recommended — ~8 min, zero queue)](docs/BUILD-GITHUB-ACTIONS.md)**
-> - **[Windows WSL2 (Ubuntu) Local Build Guide](docs/BUILD-WSL.md)**
-> - **[macOS (Xcode) Local Build Guide](docs/BUILD-MACOS-LOCAL.md)**
+> - 🌟 **[GitHub Actions Pure Linux Cloud Build (Recommended — ~8 min, zero queue)](docs/build/BUILD-GITHUB-ACTIONS.md)**
+> - **[Windows WSL2 (Ubuntu) Local Build Guide](docs/build/BUILD-WSL.md)**
+> - **[macOS (Xcode) Local Build Guide](docs/build/BUILD-MACOS-LOCAL.md)**
 
 This repository decouples the **16 KiB XNU kernel** and **`NativeAdrenoMetalV2` GPU plugin** into independent workflows so either can be built or updated without rebuilding the other.
 
@@ -53,11 +53,13 @@ Fork this repository and enable **Actions** to build both components (stock Xiao
    - **Linux Engine (Default & Recommended, ~8 min zero macOS queue, hardware-verified Run `52504140963`)**: Actions → **`build-uke-kernel-linux`** → Run workflow → downloads **`uke-kernel-min-linux`** (`kernel.macho`, `kernel.macho.sha256`, optional Ed25519 `kernel.macho.sig`, `native/native.macho`, `kernel.json`).
    - **macOS Engine (Alternative)**: Actions → **`build-uke-kernel-min`** → Run workflow → downloads **`uke-kernel-min`** with the same artifact layout.
    - Defaults: `defconfig=uke-macos_defconfig`, `core_repository=TongHuaQWQ/UniXNU`, `core_ref=macos`, `skip_prelink=false`, `ram_sku=auto` (universal 8/12 GB 16K kernel), `include_apple_auth_store=false`.
-   - **8+128 GB Units**: Use the exact same universal 16K kernel & UEFI (UFS 3.1 auto-falls back to Legacy single-doorbell mode without touching 256 GB UFS 4.0); for first-time Data setup, dispatch Actions → **`build-uke-data-seed`** with **`data_gib=80`** instead of `192` (see [`AGENTS.md §3.6`](AGENTS.md#36-storage-architecture-256-gb-ufs-40-primary-8128-gb-ufs-31-auto-compatible)).
-2. **Build `NativeAdrenoMetalV2` GPU Plugin** (Actions → **`build-nativemetal-v2`** → Run workflow):
-   - Leave inputs blank to build the `feeds.toml`-pinned **`TongHuaQWQ/NativeMetal@7035cd1`** (Adreno 732 V3b HW-VSC + PR #102 Mesa `ir3_spill` fix) + pinned Mesa `85fda3b36405`.
+   - **8+128 GB Units**: Use the exact same universal 16K kernel & UEFI (UFS 3.1 auto-falls back to Legacy single-doorbell mode without touching 256 GB UFS 4.0); for first-time Data setup, dispatch Actions → **`build-uke-data-seed`** with **`data_gib=80`** instead of `192` (see [`docs/build/STORAGE-128GB-UFS31.md`](docs/build/STORAGE-128GB-UFS31.md); it runs on `ubuntu-latest`, no macOS runner required).
+2. **Build `NativeAdrenoMetalV2` GPU Plugin** (Actions → **`build-nativemetal-v2`** → Run workflow, runs on `ubuntu-latest`):
+   - Leave inputs blank to build the `feeds.toml`-pinned **`TongHuaQWQ/NativeMetal@7035cd1`** (Adreno 732 V3b HW-VSC + PR #102 Mesa `ir3_spill` fix) + pinned Mesa `85fda3b36405`; the workflow downloads the pinned macOS SDK and builds with a Linux Mach-O toolchain, no macOS runner required.
    - Downloads artifact **`uke-nativemetal-v2`** (`NativeAdrenoMetalV2.bundle` + SHA-256) in a few minutes without rebuilding XNU.
-3. **⛔ Mandatory Post-Install Companion Apps & Userland Components (DO NOT SKIP)**:
+3. **Build APFS Data Seed for First Installation** (Actions → **`build-data-seed.yml`** → Run workflow, runs on `ubuntu-latest`, no macOS runner / `hdiutil`):
+   - Set **`data_gib=80`** (128 GB), **`192`** (256 GB), or **`400`** (512 GB); the pure-Linux workflow fetches the OS member by HTTP range, decrypts AEA with pinned `ipsw`, builds the case-insensitive APFS Data volume with `scripts/linux/data-seed/`, and packs **`uke-macos-data-seed-<size>g`** (`data.dbr`). Details: [`docs/build/BUILD-GITHUB-ACTIONS.md`](docs/build/BUILD-GITHUB-ACTIONS.md) §4.
+4. **⛔ Mandatory Post-Install Companion Apps & Userland Components (DO NOT SKIP)**:
    > Flashing `boot.img` + `vendor_boot.img` **NEVER** installs userland components. Skipping this step causes missing auto-rotation, broken GUI admin password auth, missing Apple ID/App Store, or a broken Safari symlink.
    - **Required App 1 — [`UniXNU Updater.app`](https://github.com/TongHuaQWQ/UniXNU-Updater/releases)**: Download `UniXNU-Updater-macos-arm64.zip` into `/Applications/`. Use it to install the **Apple ID / App Store / iCloud stack**, hot userland updates, and receive future wireless OTA updates (including `UniXNU Doctor`).
    - **Required App 2 — [`UniXNU Doctor.app`](https://github.com/TongHuaQWQ/UniXNU-Doctor/releases)** (also auto-delivered via `UniXNU Updater`): Runs a **20-item full-stack health check** (Qualcomm blobs, `launchd` daemon load state, Safari `AppCryptex` mount, interactive hardware lab) and exports a redacted diagnostic `.zip` + ready-to-paste **AI Driver Completion Prompt**.
@@ -72,7 +74,7 @@ Fork this repository and enable **Actions** to build both components (stock Xiao
 
 ### 2.2 Option B: Build with an AI Agent (Antigravity / Claude Code / Codex / Cursor)
 
-This repo ships a comprehensive agent handbook in [**AGENTS.md**](AGENTS.md) covering repository layout, GitHub CI dispatch, local macOS/Linux builds, validation scripts, and Apple `ld64` / Mesa pitfalls. Point your AI assistant at this repo and prompt:
+This repo ships a concise agent entry point in [**AGENTS.md**](AGENTS.md) (mandatory gates, hard rules, and a docs routing table); the detailed CI/local build guides, pitfalls, and SKU notes live in `docs/`. Point your AI assistant at this repo and prompt:
 
 > Read `AGENTS.md`, `board.toml`, `feeds.toml`, and `proprietary-files.txt` first, then help me build the native 16K macOS 27.3 kernel and `NativeAdrenoMetalV2` for Xiaomi Pad 7 (`uke`) via GitHub Actions CI or local build (never commit any proprietary firmware or secrets).
 
@@ -112,7 +114,7 @@ git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
    ./unixnu tree -D ../UniXNU-uke-macOS
    ./unixnu build kernel -D ../UniXNU-uke-macOS
    ```
-4. Build `NativeAdrenoMetalV2.bundle` independently on macOS:
+4. Build `NativeAdrenoMetalV2.bundle` independently on Linux or macOS (or use the `ubuntu-latest` Actions workflow `build-nativemetal-v2.yml`):
    ```sh
    python3 ~/unixnu-work/UniXNU-uke-macOS/scripts/build-nativemetal-v2.py \
      --source /path/to/NativeMetal \
@@ -120,7 +122,7 @@ git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
      --mesa-build /tmp/build-mesa \
      --output /tmp/out-nmv2
    ```
-   > `NativeAdrenoMetalV2` is a userspace bundle, **not** linked into XNU. Under native AMFI, updating it only requires repacking `gpuaddon` + appending its CDHash to `owner-trust.bundle` inside `vendor_boot`.
+   > `NativeAdrenoMetalV2` is a userspace bundle, **not** linked into XNU. Under native AMFI, updating it only requires repacking `gpuaddon` + appending its CDHash to `owner-trust.bundle` inside `vendor_boot`. For Linux local builds supply `--sdk`/`--ldid` (or `NATIVEMETAL_SDK`/`LDID`) with the Mach-O toolchain from `docs/build/BUILD-GITHUB-ACTIONS.md` §2.
 
 ### 2.4 Build Paired UEFI `boot.img` (32 MiB-Aligned for 16K)
 
@@ -216,7 +218,7 @@ returns 0. Full details:
 
 One-shot first install/repair (hot, no reboot): `sudo python3 scripts/install-userland-components.py --apply`.
 The signed OTA list lives in `ota-changelog.json` `userland_updates` (raw files +
-SHA-256 + Ed25519, no GitHub Release needed). [docs/USERLAND-COMPONENTS.md](docs/USERLAND-COMPONENTS.md).
+SHA-256 + Ed25519, no GitHub Release needed). [docs/build/USERLAND-COMPONENTS.md](docs/build/USERLAND-COMPONENTS.md).
 
 ### 3.4 Live Kernel Diagnostics & Charge Limit (`sysctl`)
 

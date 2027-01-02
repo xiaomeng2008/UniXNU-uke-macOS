@@ -1,8 +1,9 @@
 name: build-nativemetal-v2
 
 # Standalone workflow to build NativeAdrenoMetalV2.bundle (arm64e-apple-macos15.0)
-# independently from the XNU kernel build. Defaults to the NativeMetal repo/commit
-# pinned in feeds.toml (TongHuaQWQ/NativeMetal @ pr/adreno-732-support).
+# independently from the XNU kernel build on ubuntu-latest.
+# Defaults to the NativeMetal repo/commit pinned in feeds.toml
+# (TongHuaQWQ/NativeMetal @ pr/adreno-732-support).
 
 on:
   workflow_dispatch:
@@ -20,14 +21,16 @@ permissions:
   contents: read
 
 env:
-  HOMEBREW_NO_AUTO_UPDATE: 1
-  HOMEBREW_NO_INSTALL_CLEANUP: 1
-  HOMEBREW_NO_ENV_HINTS: 1
+  MACOSX_SDK_URL: https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz
+  MACOSX_SDK_SHA256: beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c
+  APPLE_LIBTAPI_COMMIT: fa9443738c1a18accef4244732ec6d6ee97a8133
+  XNU_LINUX_PREFIX: /home/runner/.local/xnu-linux
+  RUSTUP_TOOLCHAIN: '1.98.0'
 
 jobs:
   nativemetal-v2:
-    runs-on: macos-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Check out device repository
         uses: actions/checkout@v4
@@ -74,29 +77,138 @@ jobs:
           git -C mesa apply "$PWD/UniXNU-uke/patches/mesa/0001-ir3-spill-sparse-next-use-distance.patch"
           git -C mesa status -s
 
-      - name: Install build dependencies (LLVM, ninja, bison, flex, glslang, meson/mako/pyyaml, Rust rust-src)
+      - name: Install Linux host dependencies
         run: |
-          set -x
-          for attempt in 1 2 3; do
-            if brew install llvm ninja bison flex glslang; then break; fi
-            brew update --quiet || true
-            sleep $((attempt * 10))
-          done
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
-          python3 -m venv .venv-nmv2
-          .venv-nmv2/bin/pip install --quiet --upgrade pip meson mako pyyaml packaging setuptools
-          echo "$PWD/.venv-nmv2/bin" >> "$GITHUB_PATH"
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rust-src
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          else
-            rustup component add rust-src
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            autoconf automake bison build-essential ca-certificates clang cmake curl \
+            flex git glslang-tools libblocksruntime-dev libbsd-dev libbz2-dev libplist-dev libssl-dev \
+            libtool llvm ninja-build pkg-config python3 python3-venv uuid-dev xz-utils zlib1g-dev
+          if ! command -v llvm-objcopy >/dev/null 2>&1; then
+            candidate=$(command -v llvm-objcopy-18 || ls /usr/bin/llvm-objcopy-* 2>/dev/null | head -n 1)
+            test -n "$candidate"
+            sudo ln -sf "$candidate" /usr/local/bin/llvm-objcopy
           fi
+          if ! command -v llvm-ar >/dev/null 2>&1; then
+            candidate=$(command -v llvm-ar-18 || ls /usr/bin/llvm-ar-* 2>/dev/null | head -n 1)
+            test -n "$candidate"
+            sudo ln -sf "$candidate" /usr/local/bin/llvm-ar
+          fi
+          clang --version
+          llvm-objcopy --version
+          glslangValidator --version
+
+      - name: Download macOS 26.1 SDK (live, pinned SHA-256)
+        run: |
+          set -euxo pipefail
+          rm -rf "$RUNNER_TEMP/MacOSX26.1.sdk" "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz"
+          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" \
+            "$MACOSX_SDK_URL"
+          echo "$MACOSX_SDK_SHA256  $RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/MacOSX26.1.sdk"
+          tar -xJf "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" \
+            -C "$RUNNER_TEMP/MacOSX26.1.sdk" --strip-components=1
+          test -d "$RUNNER_TEMP/MacOSX26.1.sdk/System/Library/Frameworks/Foundation.framework"
+          test -d "$RUNNER_TEMP/MacOSX26.1.sdk/System/Library/Frameworks/Metal.framework"
+          echo "NATIVEMETAL_SDK=$RUNNER_TEMP/MacOSX26.1.sdk" >> "$GITHUB_ENV"
+
+      - name: Check out xnu-linux-toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/xnu-linux-toolchain
+          ref: feat/macos27-arm64e-vtable-and-toolchain-fixes
+          path: xnu-linux-toolchain
+
+      - name: Restore optional Linux cross-toolchain cache
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.local/xnu-linux
+          key: nativemetal-linux-tc-v2-tapi-${{ hashFiles('xnu-linux-toolchain/bootstrap.sh', 'xnu-linux-toolchain/toolchain/**') }}
+
+      - name: Build apple-libtapi for linker TAPI support (cold runs only)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          SRC="$RUNNER_TEMP/apple-libtapi"
+          rm -rf "$SRC"
+          git clone -q https://github.com/tpoechtrager/apple-libtapi.git "$SRC"
+          git -C "$SRC" checkout -q "$APPLE_LIBTAPI_COMMIT"
+          INSTALLPREFIX="$XNU_LINUX_PREFIX" CC=clang CXX=clang++ JOBS="$(nproc)" \
+            "$SRC/build.sh"
+          INSTALLPREFIX="$XNU_LINUX_PREFIX" "$SRC/install.sh"
+          test -f "$XNU_LINUX_PREFIX/include/tapi/tapi.h"
+          test -f "$XNU_LINUX_PREFIX/lib/libtapi.so"
+
+      - name: Bootstrap xnu-linux-toolchain (cold runs only)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        working-directory: xnu-linux-toolchain
+        env:
+          XNU_LINUX_WORK: ${{ runner.temp }}/xnu-linux-work
+        run: |
+          set -euxo pipefail
+          ./bootstrap.sh --prefix "$XNU_LINUX_PREFIX" --jobs "$(nproc)"
+          "$XNU_LINUX_PREFIX/cctools/bin/ld" -v > "$RUNNER_TEMP/ld-version.txt" 2>&1 || true
+          grep -q "TAPI support" "$RUNNER_TEMP/ld-version.txt"
+
+      - name: Install Python build dependencies
+        run: |
+          set -euxo pipefail
+          python3 -m venv .venv-nmv2
+          .venv-nmv2/bin/pip install --quiet --upgrade pip \
+            meson mako pyyaml packaging setuptools
+          echo "$PWD/.venv-nmv2/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust 1.98.0 with rust-src
+        run: |
+          set -euxo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+              sh -s -- -y --default-toolchain 1.98.0 --profile minimal --component rust-src
+          else
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+            rustup default 1.98.0
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default 1.98.0
           rustc --version
           cargo --version
+
+      - name: Build ldid for Linux Mach-O ad-hoc signing
+        run: |
+          set -euxo pipefail
+          rm -rf "$RUNNER_TEMP/ldid-src"
+          git clone -q https://github.com/ProcursusTeam/ldid.git "$RUNNER_TEMP/ldid-src"
+          git -C "$RUNNER_TEMP/ldid-src" checkout -q af86971ae72ec3ed3d0a699107c4e882324c941b
+          make -C "$RUNNER_TEMP/ldid-src" -j"$(nproc)" VERSION=2.1.5-procursus7
+          mkdir -p "$RUNNER_TEMP/nativemetal-bin"
+          install -m755 "$RUNNER_TEMP/ldid-src/ldid" "$RUNNER_TEMP/nativemetal-bin/ldid"
+
+      - name: Create Linux Mach-O compiler wrappers
+        run: |
+          set -euxo pipefail
+          BIN="$RUNNER_TEMP/nativemetal-bin"
+          LD64="$XNU_LINUX_PREFIX/cctools/bin/ld"
+          STRIP="$XNU_LINUX_PREFIX/cctools/bin/strip"
+          AR="$(command -v llvm-ar)"
+          CLANG="$(command -v clang)"
+          CLANGXX="$(command -v clang++)"
+          test -x "$LD64"
+          test -x "$STRIP"
+          install -m755 UniXNU-uke/scripts/linux/nativemetal-clang "$BIN/clang"
+          install -m755 UniXNU-uke/scripts/linux/nativemetal-clang "$BIN/clang++"
+          ln -sf "$AR" "$BIN/ar"
+          ln -sf "$STRIP" "$BIN/strip"
+          {
+            echo "NATIVEMETAL_LD64=$LD64"
+            echo "NATIVEMETAL_CLANG=$CLANG"
+            echo "NATIVEMETAL_CLANGXX=$CLANGXX"
+          } >> "$GITHUB_ENV"
+          NATIVEMETAL_CLANG="$CLANG" NATIVEMETAL_CLANGXX="$CLANGXX" \
+            NATIVEMETAL_LD64="$LD64" "$BIN/clang" --version
+          ls -la "$BIN"
 
       - name: Cache Cargo crates for NativeMetal V2
         uses: actions/cache@v4
@@ -108,16 +220,38 @@ jobs:
           restore-keys: uke-nativemetal-v2-cargo-${{ runner.arch }}-
 
       - name: Build NativeAdrenoMetalV2.bundle (arm64e-apple-macos15.0)
+        env:
+          NATIVEMETAL_CC: ${{ runner.temp }}/nativemetal-bin/clang
+          NATIVEMETAL_CXX: ${{ runner.temp }}/nativemetal-bin/clang++
+          NATIVEMETAL_AR: ${{ runner.temp }}/nativemetal-bin/ar
+          NATIVEMETAL_STRIP: ${{ runner.temp }}/nativemetal-bin/strip
+          NATIVEMETAL_LDID: ${{ runner.temp }}/nativemetal-bin/ldid
         run: |
-          set -x
+          set -euxo pipefail
           python3 UniXNU-uke/scripts/build-nativemetal-v2.py \
             --source NativeMetal \
             --mesa mesa \
             --mesa-build build-mesa \
-            --output out-nmv2
+            --output out-nmv2 \
+            --sdk "$NATIVEMETAL_SDK" \
+            --cc "$NATIVEMETAL_CC" \
+            --cxx "$NATIVEMETAL_CXX" \
+            --ar "$NATIVEMETAL_AR" \
+            --strip "$NATIVEMETAL_STRIP" \
+            --ldid "$NATIVEMETAL_LDID"
           ls -la out-nmv2 out-nmv2/NativeAdrenoMetalV2.bundle/Contents/MacOS
           cat out-nmv2/NativeAdrenoMetalV2.sha256
           cat out-nmv2/NativeAdrenoMetalV2.bundle/Contents/Resources/gpu-build.json
+
+      - name: Verify Linux-built arm64e Mach-O bundle
+        run: |
+          set -euxo pipefail
+          EXE=out-nmv2/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2
+          test -x "$EXE"
+          "$XNU_LINUX_PREFIX/bin/otool" -l "$EXE" > /tmp/nativemetal-otool.txt
+          grep -q LC_CODE_SIGNATURE /tmp/nativemetal-otool.txt
+          "$XNU_LINUX_PREFIX/bin/otool" -L "$EXE"
+          "$RUNNER_TEMP/nativemetal-bin/ldid" -h "$EXE"
 
       - name: Ed25519 sign NativeAdrenoMetalV2 artifact (if OTA_SIGNING_KEY set)
         env:

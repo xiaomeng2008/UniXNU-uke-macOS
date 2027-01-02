@@ -1,0 +1,11 @@
+[package]
+name = "uke-data-seed"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+apfs-writer = { path = "../apfs-writer" }
+
+[profile.release]
+opt-level = 2

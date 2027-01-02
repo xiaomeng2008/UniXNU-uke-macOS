@@ -70,12 +70,34 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
-static bool findRootLayout (RootLayout *layout, const char **why)
+// Validate a GPT ASCII partition name (1..31 chars, [A-Za-z0-9._-]).
+static bool ufsPartitionNameValid (const char *name)
+{
+  if (!name || !name[0]) return false;
+  size_t len = 0;
+  for (; name[len]; ++len) {
+    if (len >= 31) return false;
+    const char ch = name[len];
+    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+    if (!ok) return false;
+  }
+  return len > 0;
+}
+
+// Find the target partition (default "userdata", or custom GPT name via `ufs-part=<name>` for dual-boot)
+// in LUN 0's primary GPT (4096-byte sectors), then read the manifest at its first block. Read-only.
+// Returns false only if the partition name or GPT itself is unusable.
+static bool findRootLayout (RootLayout *layout, const char **why, const char *partitionName = "userdata")
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
+  if (!ufsPartitionNameValid (partitionName)) {
+    *why = "invalid ufs-part boot-arg";
+    return false;
+  }
+  const size_t wantedLen = strlen (partitionName);
+  const bool isDefaultUserdata = (wantedLen == 8 && memcmp (partitionName, "userdata", 8) == 0);
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
     *why = "GPT header read";
     return false;
@@ -119,7 +141,6 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  static const char wanted[] = "userdata";
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -137,15 +158,19 @@ static bool findRootLayout (RootLayout *layout, const char **why)
       }
     }
     bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+    for (size_t c = 0; c < wantedLen; c++) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (partitionName[c]) || entry[57 + 2 * c] != 0) {
         match = false;
         break;
       }
     }
+    // Exact match: verify UTF-16LE NUL terminator immediately after wantedLen (wantedLen <= 31 < 36).
+    if (match && (entry[56 + 2 * wantedLen] != 0 || entry[57 + 2 * wantedLen] != 0)) {
+      match = false;
+    }
     if (match) {
       if (found) {
-        *why = "duplicate userdata partition";
+        *why = isDefaultUserdata ? "duplicate userdata partition" : "duplicate target partition";
         return false;
       }
       layout->userdataFirst = le64 (entry + 32);
@@ -154,7 +179,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     }
   }
   if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
+    *why = isDefaultUserdata ? "no userdata partition" : "no target partition";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
@@ -162,7 +187,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
   gRootDiagnostic.stage = "root manifest";
   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
-    *why = "userdata first block read";
+    *why = isDefaultUserdata ? "userdata first block read" : "target first block read";
     return false;
   }
   layout->magic0 = le32 (gScratch);

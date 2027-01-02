@@ -1,9 +1,10 @@
 # macOS (Xcode) 本地构建方案
 
-> **重要建议**：如果你只是想为小米平板 7 (`uke`) 出包或日常更新，**请优先使用 [`docs/BUILD-GITHUB-ACTIONS.md`](BUILD-GITHUB-ACTIONS.md)（纯 Linux 云端 8 分钟零排队）**。
+> **重要建议**：如果你只是想为小米平板 7 (`uke`) 出包或日常更新，**请优先使用 [`docs/build/BUILD-GITHUB-ACTIONS.md`](BUILD-GITHUB-ACTIONS.md)（纯 Linux 云端 8 分钟零排队）**。
 > 仅当你拥有 Apple Silicon / Intel Mac 且需要在本地构建 **16K 内核**、**`NativeAdrenoMetalV2.bundle`** 或 **本地 APFS Data Seed (`data.dbr`)** 时，再使用本方案。
+> **提示**：`NativeAdrenoMetalV2.bundle` 与 APFS Data Seed 现已支持纯 Linux GitHub Actions（`build-nativemetal-v2.yml` / `build-data-seed.yml`，见 [`BUILD-GITHUB-ACTIONS.md`](BUILD-GITHUB-ACTIONS.md) §2 / §4），无需 Mac 即可产出；本节仅保留 Mac 本地离线构建方式。
 >
-> *(注：旧版 `docs/MACOS-BUILD.md` 是早期 4 KiB `uke_defconfig` 历史笔记，已废弃，请一律以本文档为准。)*
+> *(注：旧版 `docs/build/MACOS-BUILD.md` 是早期 4 KiB `uke_defconfig` 历史笔记，已废弃，请一律以本文档为准。)*
 
 ---
 
@@ -126,7 +127,7 @@ cd ~/unixnu-work/UniXNU
 ```
 
 ### 3.2 （可选）本地构建 `NativeAdrenoMetalV2.bundle`（Adreno 732 V3b + PR #102）
-仅在改动 GPU 驱动时需要（不改 GPU 无需重编，也不需随内核重编）：
+仅在改动 GPU 驱动时需要（不改 GPU 无需重编，也不需随内核重编）；如果在本地编译，`build-nativemetal-v2.py` 也支持 Linux 宿主机（需准备固定 SDK、`xnu-linux-toolchain` 与 `ldid`，与 `build-nativemetal-v2.yml` 相同），否则直接使用 Actions 的 `ubuntu-latest` 构建即可：
 ```sh
 python3 ~/unixnu-work/UniXNU-uke-macOS/scripts/build-nativemetal-v2.py \
   --source /path/to/NativeMetal \
@@ -136,6 +137,7 @@ python3 ~/unixnu-work/UniXNU-uke-macOS/scripts/build-nativemetal-v2.py \
 ```
 
 ### 3.3 （仅首次装机需要）本地构建 APFS Data Seed (`data.dbr`)
+> 仅需生成 Data Seed 时，优先使用纯 Linux GitHub Actions `build-data-seed.yml`（`ubuntu-latest`，见 [`BUILD-GITHUB-ACTIONS.md`](BUILD-GITHUB-ACTIONS.md) §4），无需本地 Mac。以下步骤用于必须在 macOS 本地离线生成或需要 `--skip-setup`/`--user` 等自定义参数的情况。
 先确认平板存储容量（**8+128 GB 必须用 `--gib 80`，绝不能用 192**）：
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -146,7 +148,7 @@ sudo python3 scripts/make-macos-data-seed.py "$OS_IMAGE" build/macos-data-seed/d
 ```
 
 ### 3.4 合并 `kernel.macho` 到 `vendor_boot.img` 并刷入备用槽
-参考 `AGENTS.md §5.4 Option 2` 重包 `vendor_boot_new.img`，刷入备用 A/B 槽（永不直接覆盖当前健康槽）：
+参考 [`docs/build/VENDOR-BOOT-REPACK.md`](VENDOR-BOOT-REPACK.md) Option 2 重包 `vendor_boot_new.img`，刷入备用 A/B 槽（永不直接覆盖当前健康槽）：
 ```sh
 fastboot flash vendor_boot_b /path/to/vendor_boot_new.img
 fastboot --set-active=b
@@ -158,7 +160,7 @@ fastboot reboot
 ## ⛔ Step 4：首次进系统必做（跳过欢迎页 + 询问地区/时间/管理员密码 + 强制补齐用户态组件）
 
 > **⚠️ 防用户态补丁丢失铁律**：本地编译刷完内核后，用户态组件不会自动落盘！
-> 1. **跳过 Setup Assistant 欢迎页面直进桌面**：AI **必须先主动询问用户管理员密码、时区与地区语言**，再执行 [`docs/BUILD-GITHUB-ACTIONS.md` Step 3](BUILD-GITHUB-ACTIONS.md#-step-3首次进系统跳过欢迎页面直进桌面--询问地区时间管理员密码ai-必做)。
+> 1. **跳过 Setup Assistant 欢迎页面直进桌面**：AI **必须先主动询问用户管理员密码、时区与地区语言**，再执行 [`docs/build/BUILD-GITHUB-ACTIONS.md` Step 3](BUILD-GITHUB-ACTIONS.md#-step-3首次进系统跳过欢迎页面直进桌面--询问地区时间管理员密码ai-必做)。
 > 2. **强制补齐并体检全部用户态组件**（自动旋转、SEP 密码同步、灵动岛、Gunyah）并**必装 `UniXNU Updater.app` 与 `UniXNU Doctor.app`**：
 >    ```sh
 >    sudo python3 scripts/install-userland-components.py --apply

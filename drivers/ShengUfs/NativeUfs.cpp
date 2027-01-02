@@ -2106,6 +2106,32 @@ static unsigned storeMode (void)
   }
   return static_cast<unsigned> (cached);
 }
+
+// Optional dual-boot GPT partition selector on LUN 0: `ufs-part=<name>` (1..31 ASCII chars).
+// Defaults to "userdata" when omitted so single-OS installs stay byte-for-byte unchanged.
+// Fails closed (returns nullptr) when explicitly passed with an invalid value so a typo
+// never silently falls back to touching Android's `userdata` partition.
+static const char *rootPartitionName (void)
+{
+  static bool parsed = false;
+  static bool valid = true;
+  static char name[32] = "userdata";
+  if (!parsed) {
+    char raw[32] = {};
+    if (PE_parse_boot_argn ("ufs-part", raw, sizeof (raw))) {
+      raw[sizeof (raw) - 1] = '\0';
+      if (ufsPartitionNameValid (raw)) {
+        const size_t len = strlen (raw);
+        memcpy (name, raw, len + 1);
+        valid = true;
+      } else {
+        valid = false;
+      }
+    }
+    parsed = true;
+  }
+  return valid ? name : nullptr;
+}
 }
 
 extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
@@ -3375,12 +3401,13 @@ bool NativeUfsBlock::start (IOService *provider)
       snprintf (gUkeUfsDiag, sizeof (gUkeUfsDiag),
                 "gear=%u/%u(max=%u) series=%u lanes=%u/%u pwrmode=0x%x ver=0x%x spec=0x%04x cap=0x%x "
                 "mcqs=%u mcq=%d mcqcap=0x%08x mcqcfg=0x%08x wb=%u/%u slots=%u irq=%u wait=%u list=%u coh=%d "
-                "smmu_bank=%u idr2=%08x phys=%llx",
+                "smmu_bank=%u idr2=%08x phys=%llx part=%s",
                 txGear, rxGear, maxRxGear, hsSeries, txLanes, rxLanes, pwrMode, ver, devSpec, cap,
                 (cap >> 30) & 1U, static_cast<int> (gMcqStatus), mcqcap, mcqcfg, wbType, wbUnits, gSlotCount,
                 static_cast<unsigned> (native_ufs_irq_mode), static_cast<unsigned> (gWaitMode),
                 static_cast<unsigned> (native_ufs_list_mode), static_cast<int> (gUfsCoherentProbed),
-                gUfsSmmuBank, idr2, static_cast<unsigned long long> (gHost.phys));
+                gUfsSmmuBank, idr2, static_cast<unsigned long long> (gHost.phys),
+                rootPartitionName () ? rootPartitionName () : "<invalid>");
       (void) idr0; (void) idr1; (void) cbar; (void) cba2r; (void) sctlr; (void) fsr;
     }
     if (gUkeUfsDiag[0]) setProperty ("UkeUfsDiag", gUkeUfsDiag);
@@ -3804,31 +3831,33 @@ bool NativeUfs::start (IOService *provider)
     adoptAndRead (probe);
   }
   if (probe == 10) {
-    // Read-only check before anything is flashed: LUN 0 GPT -> "userdata" -> its first block.
+    // Read-only check before anything is flashed: LUN 0 GPT -> target partition -> its first block.
     const char *why = "";
+    const char *partName = rootPartitionName ();
     if (!hostBringUp (&why)) {
       panic ("NATIVE_UFS root check: bring-up failed: %s", why);
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why)) {
+    if (!layout || !findRootLayout (layout, &why, partName)) {
       panic ("NATIVE_UFS root check: %s", why);
     }
     panic ("NATIVE_UFS root check\n"
-           "userdata first=%llx last=%llx\n"
+           "part=%s first=%llx last=%llx\n"
            "block0 magic %08x %08x ext4magic=%04x ext4blocks=%u\n"
            "manifest status=%u windows=%u",
-           layout->userdataFirst, layout->userdataLast, layout->magic0, layout->magic1,
+           partName ? partName : "<invalid>", layout->userdataFirst, layout->userdataLast, layout->magic0, layout->magic1,
            layout->ext4Magic, layout->ext4Blocks, layout->manifestStatus, layout->windows);
   }
   if (probe == 11) {
     // After the root image is flashed: manifest, then each window's own GPT (sector 1 of the
     // attached dmg disk image carries "EFI PART"). Read-only.
     const char *why = "";
+    const char *partName = rootPartitionName ();
     if (!hostBringUp (&why)) {
       panic ("NATIVE_UFS root windows: bring-up failed: %s", why);
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why)) {
+    if (!layout || !findRootLayout (layout, &why, partName)) {
       panic ("NATIVE_UFS root windows: %s", why);
     }
     uint32_t sig[4][2] = {};
@@ -3842,12 +3871,12 @@ bool NativeUfs::start (IOService *provider)
       }
     }
     panic ("NATIVE_UFS root windows\n"
-           "userdata first=%llx last=%llx manifest status=%u windows=%u\n"
+           "part=%s first=%llx last=%llx manifest status=%u windows=%u\n"
            "w0 %s off=%llx size=%llx gpt=%08x %08x read=%u\n"
            "w1 %s off=%llx size=%llx gpt=%08x %08x read=%u\n"
            "w0 sha %08x %08x %08x %08x\n"
            "w1 sha %08x %08x %08x %08x",
-           layout->userdataFirst, layout->userdataLast, layout->manifestStatus, layout->windows,
+           partName ? partName : "<invalid>", layout->userdataFirst, layout->userdataLast, layout->manifestStatus, layout->windows,
            layout->window[0].name, layout->window[0].offset, layout->window[0].size, sig[0][0], sig[0][1], seen[0],
            layout->window[1].name, layout->window[1].offset, layout->window[1].size, sig[1][0], sig[1][1], seen[1],
            be32w (layout->window[0].sha256), be32w (layout->window[0].sha256 + 4), be32w (layout->window[0].sha256 + 8), be32w (layout->window[0].sha256 + 12),
@@ -3904,18 +3933,19 @@ bool NativeUfs::startRoot (IOService *provider)
     return false;
   }
   native_ufs_root_step = 2;
+  const char *partName = rootPartitionName ();
   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-  if (!layout || !findRootLayout (layout, &why)) {
+  if (!layout || !findRootLayout (layout, &why, partName)) {
     rootDiagnosticFailure (layout ? why : "root layout allocation failed");
-    IOLog ("NativeUfs: root layout failed: %s\n", why);
+    IOLog ("NativeUfs: root layout failed (part=%s): %s\n", partName ? partName : "<invalid>", why);
     if (layout) IOFree (layout, sizeof (RootLayout));
     return false;
   }
   native_ufs_root_step = 3;
   if (layout->manifestStatus != 0) {
     rootDiagnosticFailure ("root manifest rejected");
-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
-           layout->manifestStatus, layout->magic0, layout->magic1);
+    IOLog ("NativeUfs: no valid root manifest in %s (status %u, magic %08x %08x)\n",
+           partName, layout->manifestStatus, layout->magic0, layout->magic1);
     IOFree (layout, sizeof (RootLayout));
     return false;
   }

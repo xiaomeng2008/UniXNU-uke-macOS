@@ -129,3 +129,28 @@
    git push origin refs/tags/v0.4.9 --force
    ```
 4. `.github/workflows/build.yml` 会自动在 `macos-26` 上编译、签名并在 Release `body` 内联 `<!-- unixnu-ota-verify sha256 / ed25519_sig -->` 块（让旧版 `>= v0.4.7` 仅凭 `api.github.com` 即可秒检自更新，不依赖 `objects.githubusercontent.com`）。
+
+---
+
+## 7. 默认 CI 工作流、双发布通道与 Ed25519 签名
+
+- **默认内核工作流**：`.github/workflows/build-kernel-linux.yml`（纯 Ubuntu Linux 交叉构建，约 8 分钟，零 macOS runner 排队）。
+- **双通道**（在 `ota-catalog.json` 与 `ota-changelog.json` 中声明）：
+  - **Stable（`稳定版`，`UniXNU Updater.app` 默认）**：读取经过 Ed25519 验证的 `ota-catalog.json`（`channels.stable`）+ `ota-changelog.json` + GitHub Releases（`releases/latest`）。只有真机验证后才提升 `channels.stable.version` 并打 `vX.Y.Z` 标签。
+  - **Fast（`快更版`）**：跟踪最新 GitHub tag（`/tags?per_page=1`）与 `main` HEAD 的绿色 Linux CI 构建。
+- **Ed25519 产物与清单签名**：
+  - 签名工具：`scripts/sign-ota.py`（RFC 8032 Ed25519，域分离前缀 `UX-ED25519-FILE-v1` 与 `UX-ED25519-MANIFEST-v1`）。
+  - 只要设置了仓库 secret `OTA_SIGNING_KEY`（`uxedpriv1:...`），CI 工作流（`build-kernel-linux.yml`、`build-uefi.yml`、`build-apple-auth-store.yml`、`build-nativemetal-v2.yml`）就会自动生成 `.sig` 文件。
+  - **绝不提交私钥**（`uxedpriv1:...`）。只提交公开的 `.sig` 文件以及 `ota-catalog.json` 中的 `uxed1:...` 公钥。
+  - 每次编辑 `ota-catalog.json` 或 `ota-changelog.json` 后，推送前重新签名：
+    ```sh
+    python3 scripts/sign-ota.py sign-manifest --key /path/to/ota-ed25519.priv --in ota-catalog.json --out ota-catalog.json.sig
+    python3 scripts/sign-ota.py sign-manifest --key /path/to/ota-ed25519.priv --in ota-changelog.json --out ota-changelog.json.sig
+    ```
+
+## 8. 新增配套 App 或用户态组件
+
+- 在 `ota-catalog.json` 的 `components` 下注册新的配套 app（`kind: "app_zip"`，安装到 `/Applications/<Name>.app`）或用户态组件，并重签 `ota-catalog.json.sig`。`UniXNU Updater.app` 会动态校验并安装 `app_zip` 包（SHA-256 + Ed25519 + `codesign`），无需发布新的 Updater 版本。
+- 为本地检测/修复（刷机不会安装用户态），把组件加入 `userland-components.json`（files、launchd labels、tier、source、repair、verify），让 `python3 scripts/check-userland-components.py` 能报告它。见 `userland-components.json` 规则与 [`docs/build/USERLAND-COMPONENTS.md`](USERLAND-COMPONENTS.md)。
+- 通过 OTA 发布仓库内的用户态组件（无需 GitHub Release、无需重启）：把已签名的 arm64 二进制放入 `prebuilt/userland/`（或复用 `tools/...` 下的 plist/脚本），只在 `scripts/publish-userland-ota.py` 的 `PACKAGES` 中提升**改动组件自己的 SemVer**（`0.0.1` → `0.0.2`），然后运行 `python3 scripts/publish-userland-ota.py --key <ota-ed25519.priv>` 刷新 `ota-changelog.json` 中已签名的 `userland_updates`（并重签 `.sig`）再提交。若内核大更新需要强制联动用户态更新，把它们列入 `latest.required_userland`（`ota-changelog.json`）与 `channels.stable.required_userland`（`ota-catalog.json`）—— 见本文档第 4 节。保留已通过 trustcache 的预编译 `uke-bind-mount`（CDHash 181683a7...）—— 未同步更新 trustcache 前不要用新编译的替换它。
+- 所有需要 AMFI TrustCache 白名单的用户态二进制，都必须把其 16K CDHash 登记到 `/Library/Application Support/UniXNUUpdater/trust-registry.json`（按组件名索引），确保内核、GPU 与 `AppleAuthStore` 更新重包 `vendor_boot` 时互不掉签。已安装组件版本记录在 `/Library/Application Support/UniXNUUpdater/component-versions.json`（绝不给终端用户添加「忽略版本」UI 按钮）。

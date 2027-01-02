@@ -1,5 +1,7 @@
 # 同步：镜像侧已被我改了什么（2026-11-15，给同时在做设备侧调试的那位）
 
+> **更新（2027-01-01）**：Data seed 不再需要 Mac。`build-data-seed.yml` 现在运行在 `ubuntu-latest`，用固定版本 Linux `ipsw` 解密 AEA + `scripts/linux/data-seed/` 构建 APFS Data 卷并打包 `data.dbr`，详见 [`docs/build/BUILD-GITHUB-ACTIONS.md`](build/BUILD-GITHUB-ACTIONS.md) §4；下文 2026-11-15 记录保留为历史。
+
 **我只动了 `board.toml` 一个文件**。没有碰 `package/qcom-usb-debug/`、没有碰 `workspace/uefi-uke` 固件、
 没有提交、没有推送、没有触发任何 CI。
 
@@ -28,7 +30,7 @@ APFS container` 就是候选）。
 |---|---|---|
 | `[ipsw.sha256]` | 钉了 **6 条**成员 sha256 | 全部**程序化**从 `out/ipsw/26C5035r/<member>.json` 读出来，逐条与 `.json` 复核一致 |
 | `[userdata] windows` | 加 **`App` → `Cryptex1,AppOS`** | 该成员在 26C5035r 里**存在**（54,525,952 B，sha256 `797bb1e0…23d1`）+ 它的 trust cache 也在 |
-| `[payload.runtime]` | **新增，但 `enabled = false`** | 一旦设 true，`payload`/`bootimg` 会立刻要求 Data seed（`runtime.py:52-56`），而 seed 只能在 Mac 上做 → 会把你的调试链堵死 |
+| `[payload.runtime]` | **新增，但 `enabled = false`** | 一旦设 true，`payload`/`bootimg` 会立刻要求 Data seed（`runtime.py:52-56`），而 seed 当时只能在 Mac 上做（2027-01-01 起已有纯 Linux `build-data-seed.yml`）→ 会把你的调试链堵死 |
 | `[kernel.prelink] kernelcache_sha256` | 注释从"未核实"改成**已确认** | 实测 `out/ipsw/26C5035r/kernelcache.decompressed` 的 sha256 = `d1003b51…9fe9`，与钉住的值**完全一致** |
 
 ## 三、照片里最有价值的一条：**defconfig 把 owner-root/Data 整条路关着**
@@ -49,7 +51,7 @@ CONFIG_XNU_OWNER_DATA_MOUNT / OWNER_UNION_SYSTEMOS / BOOT_PROGRESS
    → 产出 `POLICIES/NAME/{manifest.header.bin, trusted-key.bin, verification.json}` + `…/hashes.bin`
    （需要真实的 OS/SystemOS 镜像——**现在有了**）
 3. 打开 `CONFIG_XNU_OWNER_ROOT_TRUST` / `OWNER_DATA_MOUNT` / `VERIFIED_ROOT_PROBE` / `OWNER_UNION_SYSTEMOS`
-4. **Data seed**（`make-macos-data-seed.py`，只能在 Mac 上：OS 成员是 AEA 加密，本机没有 `aea`/`hdiutil`）
+4. **Data seed**（`make-macos-data-seed.py`，当时只能在 Mac 上：OS 成员是 AEA 加密，本机没有 `aea`/`hdiutil`；2027-01-01 起已可由纯 Linux `build-data-seed.yml` 生成，见顶部更新）
 5. 把 `[payload.runtime] enabled` 设为 `true` 并带 `--data-ramdisk`
 
 ## 四、要你确认/注意的两件事

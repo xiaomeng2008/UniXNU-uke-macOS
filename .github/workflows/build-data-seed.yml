@@ -1,11 +1,20 @@
 name: build-uke-data-seed
 
-# Build the macOS 27.3 (26C5035r) APFS Data seed for Xiaomi Pad 7 (uke) sized to
-# 192 GiB so it fits cleanly inside uke's 225.02 GiB userdata partition alongside
-# the ~16.4 GiB macOS root image and 1 GiB log reserve (192 + 16.4 + 1 = 209.4 GiB
-# < 225.02 GiB; the upstream sheng 210 GiB seed overlapped uke's root image).
-# Uses CONFIG_XNU_OWNER_DATA_VOLUME_UUID so the resulting data.dbr drops straight
-# into existing kernels without a kernel rebuild.
+# Build the macOS 27.3 (26C5035r) APFS Data seed for Xiaomi Pad 7 (uke) on
+# ubuntu-latest (no Mac runner / hdiutil). The seed is sized to 192 GiB by
+# default so it fits cleanly inside uke's 225.02 GiB userdata partition
+# alongside the ~16.4 GiB macOS root image and 1 GiB log reserve
+# (192 + 16.4 + 1 = 209.4 GiB < 225.02 GiB; the upstream sheng 210 GiB seed
+# overlapped uke's root image). It uses CONFIG_XNU_OWNER_DATA_VOLUME_UUID so
+# the resulting data.dbr drops straight into existing kernels without a kernel
+# rebuild.
+#
+# The OS member is read from Apple's IPSW with HTTP range requests (unixnu),
+# decrypted with the pinned Linux ipsw tool, and the APFS Data volume is
+# created by a pinned apfs-writer plus the small Linux Data seed builder in
+# scripts/linux/data-seed/ (case-insensitive volume, template symlinks,
+# xattrs, BSD flags and compressed files). The raw container is sparse and is
+# packed into the DBRDISK1 data.dbr format by UniXNU's packed_ramdisk.py.
 
 on:
   workflow_dispatch:
@@ -22,9 +31,16 @@ on:
 permissions:
   contents: read
 
+env:
+  IPSW_LINUX_URL: https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_x86_64.tar.gz
+  IPSW_LINUX_SHA256: 9276aae126aecb53bbcb30c66c893dde2f796e39e1a8d2ad4aee22b9ef8acea2
+  APFS_WRITER_REPO: https://github.com/coleleavitt/apfs-writer.git
+  APFS_WRITER_COMMIT: ff803b86ad5971e9f25350ed42149a46e2ed7b4c
+  RUSTUP_TOOLCHAIN: '1.98.0'
+
 jobs:
   data-seed:
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
@@ -58,15 +74,57 @@ jobs:
           git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
           git -C UniXNU-sm7675-common checkout -q "$sha"
 
-      - name: Host tools
-        run: brew install openssl@3 ipsw
+      - name: Install Linux host tools and pinned ipsw
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ca-certificates curl git python3
+          mkdir -p "$RUNNER_TEMP/tools"
+          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/tools/ipsw_linux.tar.gz" "$IPSW_LINUX_URL"
+          echo "$IPSW_LINUX_SHA256  $RUNNER_TEMP/tools/ipsw_linux.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/tools/ipsw_linux.tar.gz" -C "$RUNNER_TEMP/tools"
+          test -x "$RUNNER_TEMP/tools/ipsw"
+          "$RUNNER_TEMP/tools/ipsw" version
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - name: Install Rust 1.98.0
+        run: |
+          set -euxo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+              sh -s -- -y --default-toolchain 1.98.0 --profile minimal
+          else
+            rustup toolchain install 1.98.0 --profile minimal
+            rustup default 1.98.0
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default 1.98.0
+          rustc --version
+          cargo --version
+
+      - name: Build pinned Linux Data Seed builder
+        run: |
+          set -euxo pipefail
+          SRC="$RUNNER_TEMP/apfs-writer"
+          CRATE="$RUNNER_TEMP/data-seed-build"
+          rm -rf "$SRC" "$CRATE"
+          git init -q "$SRC"
+          git -C "$SRC" remote add origin "$APFS_WRITER_REPO"
+          git -C "$SRC" fetch -q --depth 1 origin "$APFS_WRITER_COMMIT" || git -C "$SRC" fetch -q origin
+          git -C "$SRC" checkout -q --detach FETCH_HEAD || git -C "$SRC" checkout -q --detach "$APFS_WRITER_COMMIT"
+          git -C "$SRC" apply "$GITHUB_WORKSPACE/UniXNU-uke/scripts/linux/data-seed/apfs-writer.patch"
+          cp -R "$GITHUB_WORKSPACE/UniXNU-uke/scripts/linux/data-seed" "$CRATE"
+          cargo build --release --locked --manifest-path "$CRATE/Cargo.toml"
+          test -x "$CRATE/target/release/uke-data-seed"
+          echo "DATA_SEED_BUILDER=$CRATE/target/release/uke-data-seed" >> "$GITHUB_ENV"
 
       - name: Fetch the macOS 27.3 OS member
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          ./unixnu fetch -D ../UniXNU-uke
-          ./unixnu ipsw fetch OS -D ../UniXNU-uke | tee /tmp/os-member.txt
+          ./unixnu ipsw fetch OS -D ../UniXNU-uke \
+            --local-module sm7675=../UniXNU-sm7675-common | tee /tmp/os-member.txt
 
       - name: Build the ${{ inputs.data_gib || '192' }} GiB macOS Data seed
         working-directory: UniXNU
@@ -75,21 +133,39 @@ jobs:
           OS=$(tail -1 /tmp/os-member.txt)
           case "$OS" in
             *.aea)
-              PLAIN=$(PYTHONPATH=scripts python3 -c 'import pathlib,sys; from unixnu.ipsw import decrypt_aea; print(decrypt_aea(pathlib.Path(sys.argv[1])))' "$OS" | tail -1)
+              echo "Decrypting AEA OS member: $OS"
+              KEY=$(ipsw fw aea --key "$OS" | sed -n 's/^base64://p' | tail -1)
+              test -n "$KEY"
+              PLAIN="${OS%.aea}"
+              rm -f "$PLAIN"
+              ipsw fw aea "$OS" -b "$KEY" -o "$(dirname "$OS")"
+              test -f "$PLAIN"
               rm -f "$OS"
               OS="$PLAIN"
               ;;
           esac
           test -f "$OS"
           echo "OS image: $OS"
-          # Sync official UniXNU/UniXNU scripts/seed-data-grow.py (adds wait_for_container 30s retry on macos-26).
-          curl -fsSL https://raw.githubusercontent.com/UniXNU/UniXNU/main/scripts/seed-data-grow.py -o scripts/seed-data-grow.py
+          GIB="${{ inputs.data_gib || '192' }}"
+          UUID="${{ inputs.volume_uuid || 'BB2462E2-040E-4F82-9C69-CACB7A872551' }}"
           mkdir -p build/macos-data-seed
-          sudo python3 scripts/make-macos-data-seed.py "$OS" build/macos-data-seed/data.dbr \
-            --gib "${{ inputs.data_gib || '192' }}" \
-            --volume-uuid "${{ inputs.volume_uuid || 'BB2462E2-040E-4F82-9C69-CACB7A872551' }}"
+          RAW="$RUNNER_TEMP/uke-data-seed-${GIB}.raw"
+          rm -f "$RAW" build/macos-data-seed/data.dbr build/macos-data-seed/data.dbr.sha256
+          "$DATA_SEED_BUILDER" "$OS" "$RAW" --gib "$GIB" --volume-uuid "$UUID" \
+            | tee build/macos-data-seed/build.json
+          PYTHONPATH=drivers/DarwinBoot/Test python3 - "$RAW" build/macos-data-seed/data.dbr <<'PY'
+          import json
+          import pathlib
+          import sys
+          from packed_ramdisk import pack
+          raw, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          metadata = pack(raw, dst)
+          print(json.dumps(metadata, indent=2))
+          pathlib.Path(str(dst) + '.pack.json').write_text(json.dumps(metadata, indent=2) + '\n')
+          PY
+          rm -f "$RAW"
           ls -lh build/macos-data-seed/data.dbr
-          shasum -a 256 build/macos-data-seed/data.dbr | tee build/macos-data-seed/data.dbr.sha256
+          sha256sum build/macos-data-seed/data.dbr | tee build/macos-data-seed/data.dbr.sha256
 
       - name: Upload the macOS Data seed
         uses: actions/upload-artifact@v4

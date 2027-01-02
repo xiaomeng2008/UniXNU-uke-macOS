@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Build NativeAdrenoMetalV2.bundle (arm64e-apple-macos15.0) on macOS CI runners
-from TongHuaQWQ/NativeMetal + pinned Mesa (manifests/mesa_pin.json)."""
+"""Build NativeAdrenoMetalV2.bundle (arm64e-apple-macos15.0) from
+TongHuaQWQ/NativeMetal + pinned Mesa (manifests/mesa_pin.json).
+
+Supports Apple macOS hosts (via xcrun + codesign) and Linux cross-builds
+(with an extracted macOS SDK, clang, cctools-port ld64 and ldid).
+"""
 
 from __future__ import annotations
 
@@ -10,7 +14,9 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -60,14 +66,74 @@ def find_tool(name: str, fallback: str | None = None) -> str:
     raise SystemExit(f'Missing required tool: {name}')
 
 
+def resolve_tool(explicit: Path | None, env_name: str, name: str) -> str:
+    if explicit is not None:
+        return str(explicit.resolve())
+    value = os.environ.get(env_name)
+    if value:
+        path = Path(value).expanduser()
+        return str(path.resolve()) if path.exists() or os.sep in value else find_tool(value)
+    if sys.platform == 'darwin' or shutil.which('xcrun'):
+        try:
+            return read('xcrun', '--find', name)
+        except subprocess.CalledProcessError:
+            pass
+    return find_tool(name)
+
+
+def resolve_sdk(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit.resolve()
+    for env_name in ('NATIVEMETAL_SDK', 'MACOSX_SDK', 'SDKROOT'):
+        value = os.environ.get(env_name)
+        if value:
+            return Path(value).expanduser().resolve()
+    return Path(read('xcrun', '--sdk', 'macosx', '--show-sdk-path')).resolve()
+
+
+def sign_bundle(executable: Path, ldid_arg: Path | None) -> str:
+    if sys.platform == 'darwin':
+        run('codesign', '--force', '--sign', '-', '--identifier', IDENTIFIER, str(executable))
+        return ''
+    ldid = str(ldid_arg.resolve()) if ldid_arg is not None else (
+        os.environ.get('LDID') or find_tool('ldid'))
+    run(ldid, '-S', f'-I{IDENTIFIER}', str(executable))
+    result = subprocess.run([ldid, '-h', str(executable)], check=True,
+                            capture_output=True, text=True)
+    detail = result.stdout + result.stderr
+    match = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)
+    if not match:
+        raise SystemExit(f'ldid did not report a CodeDirectory CDHash for {executable}')
+    print(f'[OK] ldid signed {executable} (CDHash={match[1]})', flush=True)
+    return match[1]
+
+
+def verify_macho_bundle(executable: Path) -> None:
+    header = executable.read_bytes()[:16]
+    if len(header) < 16:
+        raise SystemExit(f'Not a Mach-O file: {executable}')
+    magic, cputype, subtype, filetype = struct.unpack_from('<IiiI', header, 0)
+    if magic != 0xfeedfacf or cputype != 0x100000c or (subtype & 0xffffff) != 2 or filetype != 8:
+        raise SystemExit(
+            f'Expected arm64e MH_BUNDLE Mach-O at {executable}, got '
+            f'magic=0x{magic:x} cpu=0x{cputype:x} subtype=0x{subtype:x} filetype={filetype}')
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description='Build NativeAdrenoMetalV2.bundle on macOS')
+    ap = argparse.ArgumentParser(description='Build NativeAdrenoMetalV2.bundle for macOS')
     ap.add_argument('--source', required=True, type=Path, help='NativeMetal checkout directory')
     ap.add_argument('--mesa', required=True, type=Path, help='Pinned Mesa checkout directory')
     ap.add_argument('--mesa-build', required=True, type=Path, help='Mesa meson build directory')
     ap.add_argument('--output', required=True, type=Path, help='Output directory')
     ap.add_argument('--pac-rewriter', type=Path, default=Path(__file__).resolve().parent / 'rust-pac-rewrite.py')
-    ap.add_argument('--sdk', type=Path, default=None, help='macOS SDK path (default: xcrun --sdk macosx --show-sdk-path)')
+    ap.add_argument('--sdk', type=Path, default=None,
+                    help='macOS SDK path (default: NATIVEMETAL_SDK/MACOSX_SDK/SDKROOT or xcrun)')
+    ap.add_argument('--cc', type=Path, default=None, help='Target clang executable override')
+    ap.add_argument('--cxx', type=Path, default=None, help='Target clang++ executable override')
+    ap.add_argument('--ar', type=Path, default=None, help='Target ar executable override')
+    ap.add_argument('--strip', type=Path, default=None, help='Target strip executable override')
+    ap.add_argument('--ldid', type=Path, default=None,
+                    help='ldid executable for Linux ad-hoc signing (default: $LDID or PATH)')
     args = ap.parse_args()
 
     source = args.source.resolve()
@@ -75,17 +141,17 @@ def main() -> None:
     mesa_build = args.mesa_build.resolve()
     output = args.output.resolve()
     pac_py = args.pac_rewriter.resolve()
-    sdk = args.sdk.resolve() if args.sdk else Path(read('xcrun', '--sdk', 'macosx', '--show-sdk-path'))
+    sdk = resolve_sdk(args.sdk)
 
     assert source.is_dir(), f'Missing NativeMetal source: {source}'
     assert mesa_src.is_dir(), f'Missing Mesa source: {mesa_src}'
     assert pac_py.is_file(), f'Missing PAC rewriter: {pac_py}'
     assert sdk.is_dir(), f'Missing macOS SDK: {sdk}'
 
-    clang = read('xcrun', '--find', 'clang')
-    clangxx = read('xcrun', '--find', 'clang++')
-    ar = read('xcrun', '--find', 'ar')
-    strip = read('xcrun', '--find', 'strip')
+    clang = resolve_tool(args.cc, 'NATIVEMETAL_CC', 'clang')
+    clangxx = resolve_tool(args.cxx, 'NATIVEMETAL_CXX', 'clang++')
+    ar = resolve_tool(args.ar, 'NATIVEMETAL_AR', 'ar')
+    strip = resolve_tool(args.strip, 'NATIVEMETAL_STRIP', 'strip')
     objcopy = find_tool('llvm-objcopy')
     meson = find_tool('meson')
     ninja = find_tool('ninja')
@@ -115,7 +181,7 @@ def main() -> None:
         "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
         f"c_args = {[*flags, '-D_DARWIN_C_SOURCE', '-DHAVE_DLFCN_H=1']!r}\n"
         f"cpp_args = {flags!r}\nobjc_args = {flags!r}\n"
-        + ''.join(f"{lang}_link_args = {flags!r}\n" for lang in ('c', 'cpp', 'objc')),
+        + ''.join(f"{lang}_link_args = {[*flags, '-Wl,-fixup_chains']!r}\n" for lang in ('c', 'cpp', 'objc')),
         encoding='utf-8',
     )
     if not (mesa_build / 'build.ninja').exists():
@@ -217,7 +283,8 @@ def main() -> None:
     # 6. Rewrite Rust PAC indirect calls + strip + ad-hoc sign
     run(sys.executable, pac_py, executable, linkmap, archive.name)
     run(strip, '-x', executable)
-    run('codesign', '--force', '--sign', '-', '--identifier', IDENTIFIER, str(executable))
+    verify_macho_bundle(executable)
+    sign_bundle(executable, args.ldid)
 
     # 7. Bundle metadata
     pin = json.loads((source / 'manifests/mesa_pin.json').read_text(encoding='utf-8'))

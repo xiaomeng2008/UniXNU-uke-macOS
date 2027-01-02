@@ -3,7 +3,7 @@
 The kernel step needs macOS with Xcode: it drives xnu's makefiles with
 `xcodebuild` and the iPhoneOS SDK, and generates Mach stubs with Apple's MIG.
 GitHub's macOS runners have both. `.github/workflows/build-kernel.yml` is the
-CI version of `docs/MACOS-BUILD.md`.
+CI version of `docs/build/MACOS-BUILD.md`.
 
 ## What it builds
 

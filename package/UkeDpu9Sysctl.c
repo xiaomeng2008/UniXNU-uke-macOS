@@ -12,6 +12,7 @@
 #include <sys/fcntl.h>
 #include <libkern/libkern.h>
 #include <libkern/crypto/sha2.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "UkeOtaGpt.h"
@@ -351,6 +352,15 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_pipe_dump,
 static uint8_t g_ota_sector_buf[UKE_OTA_GPT_SECTOR_BYTES];
 static volatile uint32_t g_ota_probe_busy = 0;
 
+// Dual-boot slot protection (`ota-dualboot=1`): when macOS lives on one A/B slot (e.g. Slot B)
+// and another OS (e.g. Android) lives on the peer slot (Slot A), block inactive-slot OTA flashing
+// so wireless updaters can never overwrite the peer OS's boot/vendor_boot partitions, while keeping
+// `kern.unixnu_ota_slot_ctrl=switch_slot` available for one-click OS switching.
+static bool uke_ota_dualboot_enabled(void) {
+    uint32_t val = 0;
+    return PE_parse_boot_argn("ota-dualboot", &val, (int)sizeof(val)) && val == 1u;
+}
+
 static int uke_ota_ufs_read_cb(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst, void *ctx) {
 #pragma unused(ctx)
     if (!native_ufs_part_read) return 0;
@@ -371,6 +381,9 @@ static int uke_ota_slots_sysctl SYSCTL_HANDLER_ARGS {
     uint32_t boot_lun = 0;
     if (native_ufs_ota_get_boot_lun && native_ufs_ota_get_boot_lun(&boot_lun) == 0 && (size_t)n + 32 < sizeof(buf)) {
         n += snprintf(buf + n, sizeof(buf) - (size_t)n, " bootlun=%u ver=r82r", boot_lun);
+    }
+    if (uke_ota_dualboot_enabled() && (size_t)n + 16 < sizeof(buf)) {
+        n += snprintf(buf + n, sizeof(buf) - (size_t)n, " dualboot=1");
     }
     const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
     return SYSCTL_OUT(req, buf, len + 1);
@@ -453,6 +466,16 @@ static int uke_ota_flash_sysctl SYSCTL_HANDLER_ARGS {
     if (err || !req->newptr) return err;
 
     if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (uke_ota_dualboot_enabled()) {
+        g_ota_status.state = 4u;
+        g_ota_status.part  = UKE_OTA_PART_NONE;
+        g_ota_status.slot  = '?';
+        g_ota_status.err   = EROFS;
+        g_ota_status.done  = 0;
+        g_ota_status.total = 0;
+        strlcpy(g_ota_status.sha_hex, "dualboot_peer_protected", sizeof(g_ota_status.sha_hex));
+        return EROFS;
+    }
     if (!native_ufs_part_read || !native_ufs_ota_set_window ||
         !native_ufs_ota_write_lun4 || !native_ufs_ota_sync_lun4) {
         return ENXIO;

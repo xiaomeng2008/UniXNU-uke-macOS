@@ -10,7 +10,8 @@ int nw_mainline_init(void);
 void nw_mainline_run(void);
 void nw_mainline_poll(void);
 unsigned nw_mainline_next_wait_ms(unsigned maximum);
-void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);
+void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate, unsigned phy, unsigned width,
+                             unsigned mcs, unsigned nss, unsigned gi, unsigned ap_nss);
 void nw_mainline_signal_update(const unsigned char *bssid, int signal);
 void nw_mainline_shutdown(void);
 int nw_mainline_pending(void);
