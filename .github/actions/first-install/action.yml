@@ -1,0 +1,27 @@
+name: Prepare private first install
+description: Validate recipient and fetch firmware in the consuming runner only
+inputs:
+  recipient:
+    required: true
+    description: Local age public recipient
+  pair:
+    required: true
+    description: Shared build identifier
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RECIPIENT: ${{ inputs.recipient }}
+        PAIR: ${{ inputs.pair }}
+      run: |
+        set -euo pipefail
+        [[ "$PAIR" =~ ^[a-zA-Z0-9_-]{1,40}$ ]] || exit 1
+        [[ "$RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]] || { echo "::error::Configure UKE_AGE_RECIPIENT"; exit 1; }
+        sudo apt-get update -qq
+        sudo apt-get install -y age zstd erofs-utils mtools e2fsprogs
+        age -r "$RECIPIENT" </dev/null >/dev/null
+        echo "RECIPIENT=$RECIPIENT" >> "$GITHUB_ENV"
+        echo "PAIR=$PAIR" >> "$GITHUB_ENV"
+        cd UniXNU-uke
+        python3 scripts/fetch-xiaomi-firmware.py --rom cn --partitions bluetooth,modem,vendor,odm --out .cache/firmware

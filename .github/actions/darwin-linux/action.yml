@@ -1,0 +1,94 @@
+name: Darwin cross toolchain
+description: Install the macOS SDK, TAPI, cctools and ldid on Ubuntu
+runs:
+  using: composite
+  steps:
+    - name: Install Linux host dependencies
+      shell: bash
+      run: |
+        set -euxo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends \
+          autoconf automake bison build-essential ca-certificates clang cmake curl \
+          flex git glslang-tools libblocksruntime-dev libbsd-dev libbz2-dev libplist-dev libssl-dev \
+          libtool llvm ninja-build pkg-config python3 python3-venv uuid-dev xz-utils zlib1g-dev
+        if ! command -v llvm-objcopy >/dev/null 2>&1; then
+          candidate=$(command -v llvm-objcopy-18 || ls /usr/bin/llvm-objcopy-* 2>/dev/null | head -n 1)
+          test -n "$candidate"
+          sudo ln -sf "$candidate" /usr/local/bin/llvm-objcopy
+        fi
+        if ! command -v llvm-ar >/dev/null 2>&1; then
+          candidate=$(command -v llvm-ar-18 || ls /usr/bin/llvm-ar-* 2>/dev/null | head -n 1)
+          test -n "$candidate"
+          sudo ln -sf "$candidate" /usr/local/bin/llvm-ar
+        fi
+        clang --version
+        llvm-objcopy --version
+        glslangValidator --version
+
+    - name: Download macOS 26.1 SDK (live, pinned SHA-256)
+      shell: bash
+      run: |
+        set -euxo pipefail
+        rm -rf "$RUNNER_TEMP/MacOSX26.1.sdk" "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz"
+        curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" \
+          "https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz"
+        echo "beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c  $RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/MacOSX26.1.sdk"
+        tar -xJf "$RUNNER_TEMP/MacOSX26.1.sdk.tar.xz" \
+          -C "$RUNNER_TEMP/MacOSX26.1.sdk" --strip-components=1
+        test -d "$RUNNER_TEMP/MacOSX26.1.sdk/System/Library/Frameworks/Foundation.framework"
+        test -d "$RUNNER_TEMP/MacOSX26.1.sdk/System/Library/Frameworks/Metal.framework"
+        echo "NATIVEMETAL_SDK=$RUNNER_TEMP/MacOSX26.1.sdk" >> "$GITHUB_ENV"
+
+    - name: Check out xnu-linux-toolchain
+      uses: actions/checkout@v4
+      with:
+        repository: TongHuaQWQ/xnu-linux-toolchain
+        ref: cac804b31641dcdd30f2751133d605ed50ea0718
+        path: xnu-linux-toolchain
+
+    - name: Restore optional Linux cross-toolchain cache
+      id: tc-cache
+      uses: actions/cache@v4
+      with:
+        path: /home/runner/.local/xnu-linux
+        key: nativemetal-linux-tc-v2-tapi-${{ hashFiles('xnu-linux-toolchain/bootstrap.sh', 'xnu-linux-toolchain/toolchain/**') }}
+
+    - name: Build apple-libtapi for linker TAPI support (cold runs only)
+      if: steps.tc-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euxo pipefail
+        SRC="$RUNNER_TEMP/apple-libtapi"
+        rm -rf "$SRC"
+        git clone -q https://github.com/tpoechtrager/apple-libtapi.git "$SRC"
+        git -C "$SRC" checkout -q "fa9443738c1a18accef4244732ec6d6ee97a8133"
+        INSTALLPREFIX="$XNU_LINUX_PREFIX" CC=clang CXX=clang++ JOBS="$(nproc)" \
+          "$SRC/build.sh"
+        INSTALLPREFIX="$XNU_LINUX_PREFIX" "$SRC/install.sh"
+        test -f "$XNU_LINUX_PREFIX/include/tapi/tapi.h"
+        test -f "$XNU_LINUX_PREFIX/lib/libtapi.so"
+
+    - name: Bootstrap xnu-linux-toolchain (cold runs only)
+      if: steps.tc-cache.outputs.cache-hit != 'true'
+      working-directory: xnu-linux-toolchain
+      env:
+        XNU_LINUX_WORK: ${{ runner.temp }}/xnu-linux-work
+      shell: bash
+      run: |
+        set -euxo pipefail
+        ./bootstrap.sh --prefix "$XNU_LINUX_PREFIX" --jobs "$(nproc)"
+        "$XNU_LINUX_PREFIX/cctools/bin/ld" -v > "$RUNNER_TEMP/ld-version.txt" 2>&1 || true
+        grep -q "TAPI support" "$RUNNER_TEMP/ld-version.txt"
+
+    - name: Build ldid for Linux Mach-O ad-hoc signing
+      shell: bash
+      run: |
+        set -euxo pipefail
+        rm -rf "$RUNNER_TEMP/ldid-src"
+        git clone -q https://github.com/ProcursusTeam/ldid.git "$RUNNER_TEMP/ldid-src"
+        git -C "$RUNNER_TEMP/ldid-src" checkout -q af86971ae72ec3ed3d0a699107c4e882324c941b
+        make -C "$RUNNER_TEMP/ldid-src" -j"$(nproc)" VERSION=2.1.5-procursus7
+        mkdir -p "$RUNNER_TEMP/nativemetal-bin"
+        install -m755 "$RUNNER_TEMP/ldid-src/ldid" "$RUNNER_TEMP/nativemetal-bin/ldid"

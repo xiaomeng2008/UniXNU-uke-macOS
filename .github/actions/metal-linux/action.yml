@@ -1,0 +1,155 @@
+name: Build Metal on Linux
+description: Build and verify the pinned V2 bundle
+inputs:
+  repo:
+    description: Optional source override
+    default: ''
+  ref:
+    description: Optional revision override
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Check out NativeMetal (feeds.toml pin or dispatch override)
+      env:
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_REF: ${{ inputs.ref }}
+      shell: bash
+      run: |
+        set -x
+        python3 - <<'PY' > /tmp/nativemetal.txt
+        import os, tomllib
+        d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+        s = next(x for x in d['source'] if x['name'] == 'NativeMetal')
+        print(os.environ.get('INPUT_REPO') or s['git'])
+        print(os.environ.get('INPUT_REF') or s['commit'])
+        PY
+        url=$(sed -n 1p /tmp/nativemetal.txt)
+        ref=$(sed -n 2p /tmp/nativemetal.txt)
+        git init -q NativeMetal
+        git -C NativeMetal remote add origin "$url"
+        git -C NativeMetal fetch -q --depth 1 origin "$ref" || git -C NativeMetal fetch -q origin
+        git -C NativeMetal checkout -q --detach "$ref" || git -C NativeMetal checkout -q --detach FETCH_HEAD
+        if [ -z "$INPUT_REF" ]; then test "$(git -C NativeMetal rev-parse HEAD)" = "$ref"; fi
+        git -C NativeMetal log -1 --format='%H %s'
+
+    - name: Check out pinned Mesa (manifests/mesa_pin.json)
+      shell: bash
+      run: |
+        set -x
+        python3 - <<'PY' > /tmp/mesa_pin.txt
+        import json
+        p = json.load(open('NativeMetal/manifests/mesa_pin.json', 'r', encoding='utf-8'))
+        print(p['mesa_repository'])
+        print(p['mesa_commit'])
+        PY
+        url=$(sed -n 1p /tmp/mesa_pin.txt)
+        sha=$(sed -n 2p /tmp/mesa_pin.txt)
+        git init -q mesa
+        git -C mesa remote add origin "$url"
+        git -C mesa fetch -q --depth 1 origin "$sha"
+        git -C mesa checkout -q --detach "$sha"
+        git -C mesa rev-parse HEAD
+        git -C mesa apply "$PWD/UniXNU-uke/patches/mesa/0001-ir3-spill-sparse-next-use-distance.patch"
+        git -C mesa status -s
+
+    - name: Set up Darwin cross toolchain
+      uses: ./UniXNU-uke/.github/actions/darwin-linux
+
+    - name: Install Python build dependencies
+      shell: bash
+      run: |
+        set -euxo pipefail
+        python3 -m venv .venv-nmv2
+        .venv-nmv2/bin/pip install --quiet --upgrade pip \
+          meson mako pyyaml packaging setuptools
+        echo "$PWD/.venv-nmv2/bin" >> "$GITHUB_PATH"
+
+    - name: Install Rust 1.98.0 with rust-src
+      shell: bash
+      run: |
+        set -euxo pipefail
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain 1.98.0 --profile minimal --component rust-src
+        else
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+        fi
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.cargo/bin:$PATH"
+        rustup default 1.98.0
+        rustc --version
+        cargo --version
+
+    - name: Create Linux Mach-O compiler wrappers
+      shell: bash
+      run: |
+        set -euxo pipefail
+        BIN="$RUNNER_TEMP/nativemetal-bin"
+        LD64="$XNU_LINUX_PREFIX/cctools/bin/ld"
+        STRIP="$XNU_LINUX_PREFIX/cctools/bin/strip"
+        AR="$(command -v llvm-ar)"
+        sudo apt-get install -y --no-install-recommends clang-20
+        CLANG="$(command -v clang-20)"
+        CLANGXX="$(command -v clang++-20)"
+        "$CLANG" -target arm64e-apple-macos15.0 -fsyntax-only -xc - <<< "#include <ptrauth.h>"
+        test -x "$LD64"
+        test -x "$STRIP"
+        install -m755 UniXNU-uke/scripts/linux/nativemetal-clang "$BIN/clang"
+        install -m755 UniXNU-uke/scripts/linux/nativemetal-clang "$BIN/clang++"
+        ln -sf "$AR" "$BIN/ar"
+        ln -sf "$STRIP" "$BIN/strip"
+        {
+          echo "NATIVEMETAL_LD64=$LD64"
+          echo "NATIVEMETAL_CLANG=$CLANG"
+          echo "NATIVEMETAL_CLANGXX=$CLANGXX"
+        } >> "$GITHUB_ENV"
+        NATIVEMETAL_CLANG="$CLANG" NATIVEMETAL_CLANGXX="$CLANGXX" \
+          NATIVEMETAL_LD64="$LD64" "$BIN/clang" --version
+        ls -la "$BIN"
+
+    - name: Cache Cargo crates for NativeMetal V2
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: uke-nativemetal-v2-cargo-${{ runner.arch }}-${{ hashFiles('NativeMetal/Cargo.lock') }}
+        restore-keys: uke-nativemetal-v2-cargo-${{ runner.arch }}-
+
+    - name: Build NativeAdrenoMetalV2.bundle (arm64e-apple-macos15.0)
+      env:
+        NATIVEMETAL_CC: ${{ runner.temp }}/nativemetal-bin/clang
+        NATIVEMETAL_CXX: ${{ runner.temp }}/nativemetal-bin/clang++
+        NATIVEMETAL_AR: ${{ runner.temp }}/nativemetal-bin/ar
+        NATIVEMETAL_STRIP: ${{ runner.temp }}/nativemetal-bin/strip
+        NATIVEMETAL_LDID: ${{ runner.temp }}/nativemetal-bin/ldid
+      shell: bash
+      run: |
+        set -euxo pipefail
+        python3 UniXNU-uke/scripts/build-nativemetal-v2.py \
+          --source NativeMetal \
+          --mesa mesa \
+          --mesa-build build-mesa \
+          --output out-nmv2 \
+          --sdk "$NATIVEMETAL_SDK" \
+          --cc "$NATIVEMETAL_CC" \
+          --cxx "$NATIVEMETAL_CXX" \
+          --ar "$NATIVEMETAL_AR" \
+          --strip "$NATIVEMETAL_STRIP" \
+          --ldid "$NATIVEMETAL_LDID"
+        ls -la out-nmv2 out-nmv2/NativeAdrenoMetalV2.bundle/Contents/MacOS
+        cat out-nmv2/NativeAdrenoMetalV2.sha256
+        cat out-nmv2/NativeAdrenoMetalV2.bundle/Contents/Resources/gpu-build.json
+
+    - name: Verify Linux-built arm64e Mach-O bundle
+      shell: bash
+      run: |
+        set -euxo pipefail
+        EXE=out-nmv2/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2
+        test -x "$EXE"
+        "$XNU_LINUX_PREFIX/bin/otool" -l "$EXE" > /tmp/nativemetal-otool.txt
+        grep -q LC_CODE_SIGNATURE /tmp/nativemetal-otool.txt
+        "$XNU_LINUX_PREFIX/bin/otool" -L "$EXE"
+        "$RUNNER_TEMP/nativemetal-bin/ldid" -h "$EXE"
