@@ -68,12 +68,238 @@ jobs:
           set -euo pipefail
           git submodule update --init --depth 1 drivers/DarwinBoot
           python3 - <<'PY'
+          import re
           p = 'drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c'
           s = open(p, 'r', encoding='utf-8').read()
           assert '#define BLOCK_SIZE   SIZE_2MB' in s or '#define BLOCK_SIZE         SIZE_2MB' in s, 'BLOCK_SIZE SIZE_2MB not found'
-          import re
           s2, n = re.subn(r'(?m)^(#define\s+BLOCK_SIZE\s+)SIZE_2MB\b', r'\1SIZE_32MB', s)
-          assert n == 1, f'Expected 1 replacement, got {n}'
+          assert n == 1, f'Expected 1 BLOCK_SIZE replacement, got {n}'
+
+          # Patch 1 (12 GB RAM): scan final UEFI memory map before ExitBootServices and populate /chosen/darwinboot-memory-outside
+          if 'PopulateOutsideMemory' not in s2:
+              adt_anchor = (
+                  '    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-size") == 0) {\n'
+                  '      if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }\n'
+                  '      MemoryCandidate = *Offset;\n'
+                  '    }\n'
+              )
+              assert adt_anchor in s2, 'darwinboot-memory-size anchor not found in DarwinBoot.c'
+              s2 = s2.replace(
+                  adt_anchor,
+                  adt_anchor
+                  + '    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-outside") == 0) {\n'
+                  + '      if ((Length < 16) || ((Length & 15) != 0)) { return FALSE; }\n'
+                  + '    }\n',
+                  1,
+              )
+
+              helpers = r'''#define DARWIN_OUTSIDE_MAX_RANGES  128
+          #define DARWIN_HOLE_GUARD_BASE     0x9FFDF0000ULL
+          #define DARWIN_HOLE_GUARD_END      0xA00000000ULL
+
+          #ifndef EFI_MEMORY_RUNTIME
+          #define EFI_MEMORY_RUNTIME  0x8000000000000000ULL
+          #endif
+
+          typedef struct {
+            UINT64  Base;
+            UINT64  End;
+          } DARWIN_OUTSIDE_RANGE;
+
+          STATIC
+          BOOLEAN
+          FindOutsideTable (CONST UINT8 *Tree, UINTN TreeSize, UINTN *TableOffset, UINTN *Capacity)
+          {
+            STATIC CONST CHAR8  Name[32] = "darwinboot-memory-outside";
+            UINTN               Offset;
+            UINT32              Length;
+
+            *TableOffset = MAX_UINTN;
+            *Capacity = 0;
+            for (Offset = 0; Offset + 36 <= TreeSize; Offset += 4) {
+              if (CompareMem (Tree + Offset, Name, sizeof (Name)) != 0) { continue; }
+              Length = ReadUnaligned32 ((CONST UINT32 *)(Tree + Offset + 32)) & 0x7fffffffU;
+              if ((Length < 16) || ((Length & 15) != 0) || (Length > TreeSize - Offset - 36)) { return FALSE; }
+              *TableOffset = Offset + 36;
+              *Capacity = Length / 16;
+              return TRUE;
+            }
+            return FALSE;
+          }
+
+          STATIC
+          BOOLEAN
+          DarwinOutsideUsableType (UINT32 Type)
+          {
+            return (Type == EfiConventionalMemory) ||
+                   (Type == EfiLoaderCode) ||
+                   (Type == EfiLoaderData) ||
+                   (Type == EfiBootServicesCode) ||
+                   (Type == EfiBootServicesData);
+          }
+
+          STATIC
+          UINTN
+          DarwinOutsideSubtract (DARWIN_OUTSIDE_RANGE *Ranges, UINTN Count, UINT64 CutBase, UINT64 CutEnd)
+          {
+            DARWIN_OUTSIDE_RANGE  Out[DARWIN_OUTSIDE_MAX_RANGES];
+            UINTN                 Index;
+            UINTN                 Result = 0;
+
+            if (CutEnd <= CutBase) { return Count; }
+            for (Index = 0; Index < Count; Index++) {
+              if ((CutEnd <= Ranges[Index].Base) || (CutBase >= Ranges[Index].End)) {
+                if (Result < DARWIN_OUTSIDE_MAX_RANGES) { Out[Result++] = Ranges[Index]; }
+                continue;
+              }
+              if ((CutBase > Ranges[Index].Base) && (Result < DARWIN_OUTSIDE_MAX_RANGES)) {
+                Out[Result].Base = Ranges[Index].Base;
+                Out[Result].End  = CutBase;
+                Result++;
+              }
+              if ((CutEnd < Ranges[Index].End) && (Result < DARWIN_OUTSIDE_MAX_RANGES)) {
+                Out[Result].Base = CutEnd;
+                Out[Result].End  = Ranges[Index].End;
+                Result++;
+              }
+            }
+            CopyMem (Ranges, Out, Result * sizeof (DARWIN_OUTSIDE_RANGE));
+            return Result;
+          }
+
+          STATIC
+          UINTN
+          PopulateOutsideMemory (
+            CONST VOID  *Map,
+            UINTN       MapSize,
+            UINTN       Stride,
+            UINT64      WindowBase,
+            UINT64      WindowSize,
+            UINT8       *Table,
+            UINTN       Capacity,
+            UINT64      *TotalBytes
+            )
+          {
+            DARWIN_OUTSIDE_RANGE         Ranges[DARWIN_OUTSIDE_MAX_RANGES];
+            UINTN                        Count = 0;
+            UINTN                        Offset;
+            UINTN                        I;
+            UINTN                        J;
+            UINT64                       Bytes = 0;
+            UINTN                        OutCount = 0;
+
+            if ((Table == NULL) || (Capacity == 0)) {
+              if (TotalBytes != NULL) { *TotalBytes = 0; }
+              return 0;
+            }
+            ZeroMem (Table, Capacity * 16);
+
+            for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
+              CONST EFI_MEMORY_DESCRIPTOR  *Desc = (CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset);
+              UINT64                       Start;
+              UINT64                       End;
+
+              if (!DarwinOutsideUsableType (Desc->Type) || ((Desc->Attribute & EFI_MEMORY_RUNTIME) != 0)) { continue; }
+              if ((Desc->NumberOfPages == 0) || (Desc->NumberOfPages > (MAX_UINT64 - Desc->PhysicalStart) / EFI_PAGE_SIZE)) { continue; }
+              Start = ALIGN_VALUE (Desc->PhysicalStart, EFI_PAGE_SIZE);
+              End   = (Desc->PhysicalStart + EFI_PAGES_TO_SIZE (Desc->NumberOfPages)) & ~((UINT64)EFI_PAGE_SIZE - 1);
+              if ((End <= Start) || (Count >= DARWIN_OUTSIDE_MAX_RANGES)) { continue; }
+              Ranges[Count].Base = Start;
+              Ranges[Count].End  = End;
+              Count++;
+            }
+
+            // Exclude active DarwinBoot window and preserve the 0x9FFDF0000..0xA00000000 Boot Stamps / PRAM hole.
+            Count = DarwinOutsideSubtract (Ranges, Count, WindowBase, WindowBase + WindowSize);
+            Count = DarwinOutsideSubtract (Ranges, Count, DARWIN_HOLE_GUARD_BASE, DARWIN_HOLE_GUARD_END);
+
+            // Insertion sort ascending by Base.
+            for (I = 1; I < Count; I++) {
+              DARWIN_OUTSIDE_RANGE  Key = Ranges[I];
+              J = I;
+              while ((J > 0) && (Ranges[J - 1].Base > Key.Base)) {
+                Ranges[J] = Ranges[J - 1];
+                J--;
+              }
+              Ranges[J] = Key;
+            }
+
+            // Merge adjacent/overlapping ranges and write (base, size) pairs.
+            I = 0;
+            while ((I < Count) && (OutCount < Capacity)) {
+              UINT64  MBase = Ranges[I].Base;
+              UINT64  MEnd  = Ranges[I].End;
+              I++;
+              while ((I < Count) && (Ranges[I].Base <= MEnd)) {
+                if (Ranges[I].End > MEnd) { MEnd = Ranges[I].End; }
+                I++;
+              }
+              if (MEnd <= MBase) { continue; }
+              WriteUnaligned64 ((UINT64 *)(Table + OutCount * 16), MBase);
+              WriteUnaligned64 ((UINT64 *)(Table + OutCount * 16 + 8), MEnd - MBase);
+              Bytes += MEnd - MBase;
+              OutCount++;
+            }
+
+            if (TotalBytes != NULL) { *TotalBytes = Bytes; }
+            return OutCount;
+          }
+
+          '''
+              boot_anchor = 'STATIC\nEFI_STATUS\nEFIAPI\nBoot (\n'
+              assert boot_anchor in s2, 'Boot() anchor not found in DarwinBoot.c'
+              s2 = s2.replace(boot_anchor, helpers + boot_anchor, 1)
+
+              var_anchor = '  UINT64                          Video[6];\n'
+              assert var_anchor in s2, 'Video[6] anchor not found in DarwinBoot.c'
+              s2 = s2.replace(
+                  var_anchor,
+                  var_anchor
+                  + '  UINTN                           OutsideOffset = MAX_UINTN;\n'
+                  + '  UINTN                           OutsideCapacity = 0;\n'
+                  + '  UINTN                           OutsideCount = 0;\n'
+                  + '  UINT64                          OutsideBytes = 0;\n',
+                  1,
+              )
+
+              find_anchor = '  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }\n'
+              assert find_anchor in s2, 'AdtNode() call anchor not found in DarwinBoot.c'
+              s2 = s2.replace(
+                  find_anchor,
+                  '  if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; OutsideCapacity = 0; }\n'
+                  + find_anchor,
+                  1,
+              )
+
+              print_anchor = '  Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);\n  if (EFI_ERROR (Status)) { goto Fail; }\n'
+              assert print_anchor in s2, 'GetMap() pre-exit anchor not found in DarwinBoot.c'
+              s2 = s2.replace(
+                  print_anchor,
+                  print_anchor
+                  + '  if (OutsideOffset != MAX_UINTN) {\n'
+                  + '    OutsideCount = PopulateOutsideMemory (Map, MapSize, Stride, Address, WindowSize,\n'
+                  + '                                          (UINT8 *)(UINTN)(TreeAddress + OutsideOffset),\n'
+                  + '                                          OutsideCapacity, &OutsideBytes);\n'
+                  + '    Print (L"DARWINBOOT: outside memory: %lu/%lu ranges, 0x%lx bytes\\n",\n'
+                  + '           (UINT64)OutsideCount, (UINT64)OutsideCapacity, OutsideBytes);\n'
+                  + '  }\n',
+                  1,
+              )
+
+              exit_anchor = '    Status = gBS->ExitBootServices (mImage, Key);\n'
+              assert exit_anchor in s2, 'ExitBootServices anchor not found in DarwinBoot.c'
+              s2 = s2.replace(
+                  exit_anchor,
+                  '    if (OutsideOffset != MAX_UINTN) {\n'
+                  + '      OutsideCount = PopulateOutsideMemory (Map, MapSize, Stride, Address, WindowSize,\n'
+                  + '                                            (UINT8 *)(UINTN)(TreeAddress + OutsideOffset),\n'
+                  + '                                            OutsideCapacity, &OutsideBytes);\n'
+                  + '    }\n'
+                  + exit_anchor,
+                  1,
+              )
+              print('Patched', p, '-> PopulateOutsideMemory for /chosen/darwinboot-memory-outside')
+
           open(p, 'w', encoding='utf-8').write(s2)
           print('Patched', p, '-> BLOCK_SIZE = SIZE_32MB')
           PY
@@ -92,6 +318,94 @@ jobs:
           ref: ${{ inputs.uefi_ref || 'uke' }}
           submodules: recursive
           path: uefi-uke
+
+      - name: Patch UkeBootMemoryDxe to register 12 GB upper 4 GiB DRAM
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = 'uefi-uke/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c'
+          s = open(p, 'r', encoding='utf-8').read()
+          if 'UPPER_DRAM_BASE' in s:
+              print('UkeBootMemoryDxe.c already patched for upper 4 GiB DRAM')
+              raise SystemExit(0)
+
+          def_anchor = (
+              '#define ADD_LIMIT         SIZE_2GB     // DarwinBoot wants one contiguous 1 GiB window\n'
+              '#define ADD_BELOW         SIZE_4GB     // stay inside what the MMU setup maps\n'
+          )
+          assert def_anchor in s, 'ADD_LIMIT/ADD_BELOW anchor not found in UkeBootMemoryDxe.c'
+          s = s.replace(
+              def_anchor,
+              def_anchor
+              + '#define UPPER_DRAM_BASE   0xA00000000ULL  // 12 GB SKU upper 4 GiB DRAM bank\n'
+              + '#define UPPER_DRAM_END    0xB00000000ULL\n'
+              + '#define HOLE_GUARD_BASE   0x9FFDF0000ULL  // preserve Boot Stamps / PRAM hole\n'
+              + '#define HOLE_GUARD_END    0xA00000000ULL\n',
+              1,
+          )
+
+          end_anchor = '  DEBUG ((DEBUG_WARN , "UKEMEM: added 0x%lx bytes of system memory\\n", Added));\n}'
+          assert end_anchor in s, 'AddMemory end anchor not found in UkeBootMemoryDxe.c'
+          upper_block = '''  //
+            // 12 GB SKU: register upper 4 GiB (0xA00000000..0xB00000000) via gDS->AddMemorySpace(),
+            // validated strictly against live DT /memory (Banks[] via Holes[]) and preserving the
+            // 0x9FFDF0000..0xA00000000 Boot Stamps / PRAM hole. On 8 GB SKUs live DT has no bank here.
+            //
+            {
+              UINT64  UpperAdded = 0;
+
+              for (Index = 0; Index < HoleCount; Index++) {
+                UINT64  UBase = MAX (Holes[Index].Base, UPPER_DRAM_BASE);
+                UINT64  UEnd  = MIN (Holes[Index].End, UPPER_DRAM_END);
+
+                if (UEnd <= UBase) {
+                  continue;
+                }
+
+                Pieces[0].Base = UBase;
+                Pieces[0].End  = UEnd;
+                PieceCount     = 1;
+                for (Other = 0; Other < ReservedCount; Other++) {
+                  PieceCount = Subtract (Pieces, PieceCount, ReservedRanges[Other]);
+                }
+                PieceCount = Subtract (Pieces, PieceCount, (RANGE){ HOLE_GUARD_BASE, HOLE_GUARD_END });
+
+                for (Other = 0; Other < PieceCount; Other++) {
+                  Base = ALIGN_VALUE (Pieces[Other].Base, SIZE_2MB);
+                  End  = Pieces[Other].End & ~((UINT64)SIZE_2MB - 1);
+                  if ((End <= Base) || (End - Base < MIN_PIECE_SIZE)) {
+          continue;
+                  }
+
+                  Status = gDS->AddMemorySpace (
+                        EfiGcdMemoryTypeSystemMemory,
+                        Base,
+                        End - Base,
+                        EFI_MEMORY_UC | EFI_MEMORY_WC | EFI_MEMORY_WT | EFI_MEMORY_WB
+                        );
+                  if (!EFI_ERROR (Status)) {
+          Status = gDS->SetMemorySpaceAttributes (Base, End - Base, EFI_MEMORY_WB);
+          if (EFI_ERROR (Status)) {
+            gDS->RemoveMemorySpace (Base, End - Base);
+          } else {
+            UpperAdded += End - Base;
+          }
+                  }
+
+                  DEBUG ((DEBUG_WARN , "UKEMEM: upper 4G system memory 0x%lx-0x%lx %r\\n", Base, End - 1, Status));
+                }
+              }
+
+              DEBUG ((DEBUG_WARN , "UKEMEM: added 0x%lx bytes of upper 4G system memory\\n", UpperAdded));
+            }
+
+            DEBUG ((DEBUG_WARN , "UKEMEM: added 0x%lx bytes of system memory\\n", Added));
+          }'''
+          s = s.replace(end_anchor, upper_block, 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('Patched', p, '-> upper 4 GiB 0xA00000000..0xB00000000 registration')
+          PY
+          grep -n 'UPPER_DRAM_BASE\|HOLE_GUARD_BASE' uefi-uke/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c
 
       - name: Restore cached uke UEFI DXE binaries
         id: uefi-bins-cache
