@@ -94,6 +94,8 @@ def main():
                         help='DRAM base for /chosen/dram-base; UKE_DRAM_BASE overrides the default 0x80000000')
     parser.add_argument('--owned-memory-size', type=lambda value: int(value, 0), default=None,
                         help='Explicit DarwinBoot contiguous window request, 256 MiB..8 GiB in 2 MiB steps')
+    parser.add_argument('--owned-memory-outside-ranges', type=lambda value: int(value, 0), default=64,
+                        help='Number of zero-initialized (base, size) slots for /chosen/darwinboot-memory-outside (default: 64, matching board.toml)')
     parser.add_argument('--root-match-volume-uuid', default=None,
                         help='/chosen/root-matching: select the root by the UUID of an IOMedia (the standard source mechanism)')
     parser.add_argument('--unique-chip-id', type=lambda value: int(value, 16), default=None,
@@ -130,6 +132,8 @@ def main():
         parser.error('--unique-chip-id and --chip-id must be supplied together')
     if args.unique_chip_id is not None and not (0 < args.unique_chip_id < 1 << 64 and 0 < args.chip_id < 1 << 32):
         parser.error('--unique-chip-id must fit 8 bytes and --chip-id 4 bytes, both nonzero')
+    if not 0 <= args.owned_memory_outside_ranges <= 256:
+        parser.error('--owned-memory-outside-ranges must be between 0 and 256')
     if args.owned_memory_size is not None and (
             not 0x10000000 <= args.owned_memory_size <= 0x200000000
             or args.owned_memory_size % 0x200000):
@@ -187,6 +191,8 @@ def main():
                         *([('text-fixups', b''.join(f.encode() + b'\0' for f in args.text_fixup))] if args.text_fixup else []),
                         *( [('darwinboot-memory-size', struct.pack('<Q', args.owned_memory_size))]
                            if args.owned_memory_size else [] ),
+                        *( [('darwinboot-memory-outside', bytes(args.owned_memory_outside_ranges * 16))]
+                           if args.owned_memory_outside_ranges else [] ),
                         ('dram-base', struct.pack('<Q', args.dram_base)),
                         ('dram-size', struct.pack('<Q', args.dram_size)),
                         ('embedded-panic-log-size', struct.pack('<I', PANIC_LOG_SIZE)),
